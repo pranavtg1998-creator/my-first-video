@@ -1,0 +1,28 @@
+name: Render Video
+
+on:
+  workflow_dispatch:
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Get my images
+        uses: actions/checkout@v4
+
+      - name: Install FFmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+
+      - name: Make the video
+        run: |
+          ffmpeg -y \
+            -loop 1 -t 4 -i img1.png \
+            -loop 1 -t 4 -i img2.png \
+            -filter_complex "[0:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1,fps=30,format=yuv420p[v0];[1:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1,fps=30,format=yuv420p[v1];[v0][v1]xfade=transition=fade:duration=1:offset=3[outv]" \
+            -map "[outv]" -c:v libx264 -pix_fmt yuv420p -movflags +faststart output.mp4
+
+      - name: Save video to download
+        uses: actions/upload-artifact@v4
+        with:
+          name: rendered-video
+          path: output.mp4
