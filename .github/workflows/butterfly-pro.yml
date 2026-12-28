@@ -1,0 +1,755 @@
+name: Butterfly Effect PRO (Motion Graphics)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install FFmpeg and espeak-ng
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg espeak-ng fonts-dejavu-core
+
+      - name: Install Kokoro and Playwright
+        run: |
+          pip install kokoro-onnx soundfile numpy playwright
+          playwright install chromium
+          playwright install-deps chromium
+
+      - name: Download Kokoro voice model
+        run: |
+          curl -fL -o kokoro-v1.0.onnx https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.1/kokoro-v1.0.fp16.onnx
+          curl -fL -o voices-v1.0.bin https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.1/voices-v1.0.bin
+
+      - name: Render Motion Graphics Video
+        run: |
+          python3 - << 'EOF'
+          import json, math, os, subprocess
+          import numpy as np
+          import soundfile as sf
+          from kokoro_onnx import Kokoro
+          from playwright.sync_api import sync_playwright
+
+          SCENES = [
+              "In 1961, a meteorologist rounded one tiny number on a computer, from 0.506127 to 0.506. That invisible change completely rewrote the weather forecast.",
+              "Edward Lorenz had just discovered the Butterfly Effect: one microscopic shift today can trigger a massive, unpredictable storm weeks later.",
+              "Most people think big outcomes require big moments. In reality, complex systems don't move in straight lines. Small causes multiply fast.",
+              "Leave your house thirty seconds late, and you miss a train, meet a different stranger, or step onto a completely different timeline.",
+              "The same rule shapes your habits. One skipped day feels harmless. One extra hour of focus feels tiny. Over a year, they split your future in two.",
+              "You can't control the storm a month from now. You only control the small wings you flap today. Choose them carefully."
+          ]
+
+          # 1. Generate Kokoro AI voiceover + exact scene timestamps
+          kokoro = Kokoro("kokoro-v1.0.onnx", "voices-v1.0.bin")
+          sr = 24000
+          lead_in = 0.35
+          gap = 0.30
+
+          voice_parts = [np.zeros(int(lead_in * sr), dtype=np.float32)]
+          timings = []
+          cursor = lead_in
+
+          for text in SCENES:
+              samples, sr = kokoro.create(text, voice="am_michael", speed=1.06, lang="en-us")
+              dur = len(samples) / float(sr)
+              timings.append({"start": round(cursor, 3), "end": round(cursor + dur, 3), "text": text})
+              voice_parts.append(samples.astype(np.float32))
+              voice_parts.append(np.zeros(int(gap * sr), dtype=np.float32))
+              cursor += dur + gap
+
+          tail = 1.2
+          voice_parts.append(np.zeros(int(tail * sr), dtype=np.float32))
+          voice = np.concatenate(voice_parts)
+          total_dur = len(voice) / float(sr)
+          print(f"Voiceover ready: {total_dur:.2f}s")
+
+          # Normalize voice cleanly
+          peak = np.max(np.abs(voice)) + 1e-6
+          voice = (voice / peak) * 0.85
+
+          # 2. Procedural dark cinematic ambient music bed + transition pulses
+          t_arr = np.linspace(0, total_dur, len(voice), endpoint=False, dtype=np.float32)
+          lfo1 = 0.65 + 0.35 * np.sin(2 * np.pi * 0.11 * t_arr)
+          lfo2 = 0.60 + 0.40 * np.sin(2 * np.pi * 0.07 * t_arr + 1.2)
+          pad = (
+              0.38 * np.sin(2 * np.pi * 73.42 * t_arr) +
+              0.28 * np.sin(2 * np.pi * 110.00 * t_arr) * lfo1 +
+              0.20 * np.sin(2 * np.pi * 174.61 * t_arr) * lfo2 +
+              0.14 * np.sin(2 * np.pi * 220.00 * t_arr) * lfo1 +
+              0.08 * np.sin(2 * np.pi * 329.63 * t_arr) * lfo2
+          )
+          # Fade ambient in and out
+          fade_n = int(1.5 * sr)
+          env = np.ones_like(pad)
+          env[:fade_n] = np.linspace(0, 1, fade_n)
+          env[-fade_n:] = np.linspace(1, 0, fade_n)
+          pad = pad * env * 0.095
+
+          # Subtle low sub-pulse + soft air whoosh on each scene cut
+          sfx = np.zeros_like(voice)
+          for item in timings:
+              idx0 = int(max(0, (item["start"] - 0.15)) * sr)
+              plen = int(0.45 * sr)
+              if idx0 + plen < len(sfx):
+                  pt = np.linspace(0, 0.45, plen, dtype=np.float32)
+                  freq_sweep = 95.0 * np.exp(-pt * 5.5) + 38.0
+                  phase = 2 * np.pi * np.cumsum(freq_sweep) / sr
+                  thump = np.sin(phase) * np.exp(-pt * 8.0) * 0.22
+                  sfx[idx0:idx0+plen] += thump
+
+          mix = np.tanh((voice + pad + sfx) * 1.05) * 0.92
+          sf.write("mix.wav", mix, sr)
+
+          # 3. Write self-contained HTML5 Canvas 1080x1920 motion graphics engine
+          HTML = r'''<!DOCTYPE html>
+          <html><head><meta charset="utf-8"><style>
+          *{margin:0;padding:0;box-sizing:border-box}
+          body{width:1080px;height:1920px;overflow:hidden;background:#07090D}
+          canvas{display:block;width:1080px;height:1920px}
+          </style></head><body>
+          <canvas id="c" width="1080" height="1920"></canvas>
+          <script>
+          const TIMINGS = __TIMINGS_JSON__;
+          const TOTAL_DUR = __TOTAL_DUR__;
+          const canvas = document.getElementById("c");
+          const ctx = canvas.getContext("2d");
+          const W = 1080, H = 1920;
+
+          const GOLD = "#F5C451";
+          const GOLD_DIM = "rgba(245,196,81,0.22)";
+          const CYAN = "#7DD3FC";
+          const RED = "#F87171";
+          const WHITE = "#F8FAFC";
+          const SLATE = "#94A3B8";
+
+          // Precompute 2200 steps of the real Lorenz Attractor for two nearby points
+          function buildLorenz(x0, y0, z0, n=2200, dt=0.008) {
+            const pts = [];
+            let x=x0, y=y0, z=z0;
+            const s=10, r=28, b=8/3;
+            for (let i=0; i<n; i++) {
+              const dx = s*(y-x), dy = x*(r-z)-y, dz = x*y - b*z;
+              x += dx*dt; y += dy*dt; z += dz*dt;
+              pts.push([x, y, z]);
+            }
+            return pts;
+          }
+          const LORENZ_A = buildLorenz(0.1, 0.0, 0.0);
+          const LORENZ_B = buildLorenz(0.1008, 0.0, 0.0);
+
+          // Deterministic ambient particles
+          const DUST = Array.from({length: 55}, (_, i) => ({
+            x: ((i * 197.3) % W),
+            y: ((i * 311.7) % H),
+            r: 1.2 + (i % 4) * 0.9,
+            sp: 12 + (i % 7) * 6,
+            ph: i * 0.9
+          }));
+
+          const easeOut = t => 1 - Math.pow(1 - Math.max(0, Math.min(1, t)), 3);
+          const clamp01 = t => Math.max(0, Math.min(1, t));
+
+          function roundRect(x, y, w, h, r) {
+            ctx.beginPath();
+            ctx.roundRect(x, y, w, h, r);
+          }
+
+          function drawBackground(t) {
+            const g = ctx.createRadialGradient(W/2, H*0.42, 60, W/2, H*0.45, H*0.75);
+            g.addColorStop(0, "#111827");
+            g.addColorStop(0.55, "#090D14");
+            g.addColorStop(1, "#05070A");
+            ctx.fillStyle = g;
+            ctx.fillRect(0, 0, W, H);
+
+            // Subtle architectural grid
+            ctx.strokeStyle = "rgba(148,163,184,0.045)";
+            ctx.lineWidth = 1;
+            const step = 90;
+            const shift = (t * 8) % step;
+            for (let x=0; x<W; x+=step) {
+              ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke();
+            }
+            for (let y=shift; y<H; y+=step) {
+              ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke();
+            }
+
+            // Floating gold dust
+            for (const p of DUST) {
+              const py = (p.y - t * p.sp + H * 10) % H;
+              const px = p.x + Math.sin(t * 0.7 + p.ph) * 18;
+              const a = 0.14 + 0.12 * Math.sin(t * 1.4 + p.ph);
+              ctx.fillStyle = `rgba(245,196,81,${a.toFixed(3)})`;
+              ctx.beginPath();
+              ctx.arc(px, py, p.r, 0, Math.PI * 2);
+              ctx.fill();
+            }
+
+            // Top progress bar
+            ctx.fillStyle = "rgba(255,255,255,0.08)";
+            ctx.fillRect(60, 72, W - 120, 6);
+            ctx.fillStyle = GOLD;
+            ctx.fillRect(60, 72, (W - 120) * clamp01(t / TOTAL_DUR), 6);
+          }
+
+          // SCENE 0: 1961 Rounding Glitch (0.506127 -> 0.506)
+          function drawScene0(p, t) {
+            const enter = easeOut(p * 3.5);
+            const glitchPhase = clamp01((p - 0.34) / 0.18);
+            const chaosPhase = clamp01((p - 0.50) / 0.42);
+
+            ctx.save();
+            ctx.globalAlpha = enter;
+            ctx.translate(0, (1 - enter) * 50);
+
+            // Eyebrow pill
+            roundRect(W/2 - 210, 290, 420, 56, 28);
+            ctx.fillStyle = "rgba(245,196,81,0.12)";
+            ctx.fill();
+            ctx.strokeStyle = "rgba(245,196,81,0.45)";
+            ctx.lineWidth = 2;
+            ctx.stroke();
+            ctx.fillStyle = GOLD;
+            ctx.font = "700 26px 'DejaVu Sans', sans-serif";
+            ctx.textAlign = "center";
+            ctx.fillText("1961  ·  MIT WEATHER LAB", W/2, 327);
+
+            // Glass terminal card
+            roundRect(90, 410, W - 180, 520, 32);
+            ctx.fillStyle = "rgba(15,23,42,0.78)";
+            ctx.fill();
+            ctx.strokeStyle = glitchPhase > 0 ? "rgba(248,113,113,0.45)" : "rgba(148,163,184,0.25)";
+            ctx.lineWidth = 2.5;
+            ctx.stroke();
+
+            ctx.fillStyle = SLATE;
+            ctx.font = "600 28px 'DejaVu Sans', sans-serif";
+            ctx.fillText("INITIAL ATMOSPHERE VARIABLE", W/2, 495);
+
+            // Big monospace number 0.506127 -> 0.506
+            const baseText = "0.506";
+            const dropText = "127";
+            ctx.font = "700 132px 'DejaVu Sans Mono', monospace";
+            const wBase = ctx.measureText(baseText).width;
+            const wDrop = ctx.measureText(dropText).width;
+            const startX = W/2 - (wBase + wDrop * (1 - glitchPhase * 0.4)) / 2;
+
+            ctx.textAlign = "left";
+            ctx.fillStyle = WHITE;
+            ctx.shadowColor = "rgba(245,196,81,0.35)";
+            ctx.shadowBlur = 24;
+            ctx.fillText(baseText, startX, 660);
+            ctx.shadowBlur = 0;
+
+            if (glitchPhase < 0.98) {
+              const jx = glitchPhase > 0 ? Math.sin(t * 95) * 10 * glitchPhase : 0;
+              ctx.save();
+              ctx.globalAlpha = 1 - glitchPhase;
+              ctx.fillStyle = glitchPhase > 0 ? RED : GOLD;
+              ctx.fillText(dropText, startX + wBase + jx, 660);
+              if (glitchPhase > 0.15) {
+                ctx.strokeStyle = RED;
+                ctx.lineWidth = 10;
+                ctx.beginPath();
+                ctx.moveTo(startX + wBase - 10, 615);
+                ctx.lineTo(startX + wBase + wDrop + 10, 615);
+                ctx.stroke();
+              }
+              ctx.restore();
+            }
+
+            // Delta bar
+            ctx.textAlign = "center";
+            const errPct = Math.round(easeOut(chaosPhase) * 100);
+            ctx.fillStyle = chaosPhase > 0.1 ? RED : SLATE;
+            ctx.font = "700 32px 'DejaVu Sans', sans-serif";
+            ctx.fillText(chaosPhase > 0.05 ? `FORECAST DIVERGENCE: ${errPct}%` : "DIFFERENCE: -0.000127", W/2, 780);
+
+            roundRect(160, 815, W - 320, 26, 13);
+            ctx.fillStyle = "rgba(255,255,255,0.08)";
+            ctx.fill();
+            const barW = Math.max(20, (W - 320) * easeOut(chaosPhase));
+            roundRect(160, 815, barW, 26, 13);
+            const bg = ctx.createLinearGradient(160, 0, W - 160, 0);
+            bg.addColorStop(0, GOLD);
+            bg.addColorStop(1, RED);
+            ctx.fillStyle = bg;
+            ctx.fill();
+
+            ctx.restore();
+          }
+
+          // SCENE 1: Live 3D Lorenz Butterfly Attractor
+          function drawScene1(p, t) {
+            const enter = easeOut(p * 4);
+            ctx.save();
+            ctx.globalAlpha = enter;
+
+            ctx.fillStyle = GOLD;
+            ctx.font = "700 30px 'DejaVu Sans', sans-serif";
+            ctx.textAlign = "center";
+            ctx.fillText("LIVE LORENZ CHAOS SIMULATION", W/2, 260);
+            ctx.fillStyle = SLATE;
+            ctx.font = "500 26px 'DejaVu Sans', sans-serif";
+            ctx.fillText("Two paths starting 0.0008 apart", W/2, 312);
+
+            const maxIdx = Math.min(LORENZ_A.length - 1, Math.floor(120 + p * (LORENZ_A.length - 140)));
+            const rot = t * 0.28;
+            const cosR = Math.cos(rot), sinR = Math.sin(rot);
+            const proj = ([x, y, z]) => {
+              const rx = x * cosR - y * sinR;
+              const sx = W/2 + rx * 20.5;
+              const sy = 1090 - (z - 8) * 17.5;
+              return [sx, sy];
+            };
+
+            function drawTrail(arr, color, glow, lw) {
+              ctx.save();
+              ctx.strokeStyle = color;
+              ctx.lineWidth = lw;
+              ctx.lineJoin = "round";
+              ctx.shadowColor = glow;
+              ctx.shadowBlur = 16;
+              ctx.beginPath();
+              for (let i = 0; i <= maxIdx; i += 2) {
+                const [sx, sy] = proj(arr[i]);
+                if (i === 0) ctx.moveTo(sx, sy); else ctx.lineTo(sx, sy);
+              }
+              ctx.stroke();
+              const [hx, hy] = proj(arr[maxIdx]);
+              ctx.fillStyle = WHITE;
+              ctx.beginPath();
+              ctx.arc(hx, hy, 10, 0, Math.PI * 2);
+              ctx.fill();
+              ctx.restore();
+            }
+
+            drawTrail(LORENZ_A, "rgba(125,211,252,0.85)", CYAN, 3.5);
+            drawTrail(LORENZ_B, GOLD, GOLD, 4.2);
+
+            // Legend pills
+            roundRect(150, 1170, 350, 58, 29);
+            ctx.fillStyle = "rgba(125,211,252,0.12)";
+            ctx.fill();
+            ctx.fillStyle = CYAN;
+            ctx.font = "700 24px 'DejaVu Sans Mono', monospace";
+            ctx.fillText("● PATH A: 0.506127", 325, 1208);
+
+            roundRect(580, 1170, 350, 58, 29);
+            ctx.fillStyle = "rgba(245,196,81,0.14)";
+            ctx.fill();
+            ctx.fillStyle = GOLD;
+            ctx.fillText("● PATH B: 0.506000", 755, 1208);
+
+            ctx.restore();
+          }
+
+          // SCENE 2: Linear Expectation vs Exponential Chaos
+          function drawScene2(p, t) {
+            const enter = easeOut(p * 4);
+            const prog = easeOut(clamp01((p - 0.08) / 0.80));
+            ctx.save();
+            ctx.globalAlpha = enter;
+
+            ctx.fillStyle = WHITE;
+            ctx.font = "700 44px 'DejaVu Sans', sans-serif";
+            ctx.textAlign = "center";
+            ctx.fillText("SMALL CAUSES MULTIPLY", W/2, 290);
+
+            const gx = 130, gy = 1080, gw = 820, gh = 640;
+            // Axes
+            ctx.strokeStyle = "rgba(148,163,184,0.35)";
+            ctx.lineWidth = 3;
+            ctx.beginPath();
+            ctx.moveTo(gx, gy - gh); ctx.lineTo(gx, gy); ctx.lineTo(gx + gw, gy);
+            ctx.stroke();
+
+            // Linear dashed line
+            ctx.save();
+            ctx.setLineDash([14, 14]);
+            ctx.strokeStyle = SLATE;
+            ctx.lineWidth = 4;
+            ctx.beginPath();
+            ctx.moveTo(gx, gy - 40);
+            ctx.lineTo(gx + gw * prog, gy - 40 - 210 * prog);
+            ctx.stroke();
+            ctx.restore();
+
+            ctx.fillStyle = SLATE;
+            ctx.font = "600 26px 'DejaVu Sans', sans-serif";
+            ctx.textAlign = "right";
+            if (prog > 0.3) ctx.fillText("WHAT WE EXPECT", gx + gw, gy - 270);
+
+            // Exponential gold curve
+            ctx.save();
+            ctx.strokeStyle = GOLD;
+            ctx.lineWidth = 8;
+            ctx.shadowColor = GOLD;
+            ctx.shadowBlur = 22;
+            ctx.beginPath();
+            const steps = Math.max(2, Math.floor(120 * prog));
+            let lx = gx, ly = gy - 40;
+            for (let i = 0; i <= steps; i++) {
+              const u = (i / 120);
+              const px = gx + u * gw;
+              const py = gy - 40 - Math.pow(u, 3.1) * (gh - 90);
+              if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+              lx = px; ly = py;
+            }
+            ctx.stroke();
+            ctx.fillStyle = WHITE;
+            ctx.beginPath();
+            ctx.arc(lx, ly, 13, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.restore();
+
+            // Multiplier readout
+            const mult = Math.round(1 + Math.pow(prog, 3.2) * 999);
+            roundRect(170, 380, 360, 130, 24);
+            ctx.fillStyle = "rgba(245,196,81,0.12)";
+            ctx.fill();
+            ctx.strokeStyle = "rgba(245,196,81,0.5)";
+            ctx.lineWidth = 2;
+            ctx.stroke();
+            ctx.textAlign = "left";
+            ctx.fillStyle = SLATE;
+            ctx.font = "600 22px 'DejaVu Sans', sans-serif";
+            ctx.fillText("CASCADE EFFECT", 205, 425);
+            ctx.fillStyle = GOLD;
+            ctx.font = "700 58px 'DejaVu Sans Mono', monospace";
+            ctx.fillText(`${mult.toLocaleString()}x`, 205, 488);
+
+            ctx.restore();
+          }
+
+          // SCENE 3: 30 Seconds Late Branching Timeline
+          function drawScene3(p, t) {
+            const enter = easeOut(p * 4);
+            ctx.save();
+            ctx.globalAlpha = enter;
+
+            // Digital clock card
+            const secs = Math.min(30, Math.floor(easeOut(clamp01(p / 0.25)) * 30));
+            roundRect(W/2 - 230, 250, 460, 120, 28);
+            ctx.fillStyle = "rgba(15,23,42,0.85)";
+            ctx.fill();
+            ctx.strokeStyle = secs >= 30 ? GOLD : "rgba(148,163,184,0.3)";
+            ctx.lineWidth = 3;
+            ctx.stroke();
+
+            ctx.textAlign = "center";
+            ctx.fillStyle = secs >= 30 ? GOLD : WHITE;
+            ctx.font = "700 66px 'DejaVu Sans Mono', monospace";
+            ctx.fillText(`08:00:${String(secs).padStart(2, "0")}`, W/2, 333);
+
+            // Branching nodes
+            const nodes = [
+              {y: 530, label: "30 SECONDS LATE", sub: "Tiny delay at the door", at: 0.12},
+              {y: 740, label: "MISS THE TRAIN", sub: "Wait 6 minutes for the next one", at: 0.34},
+              {y: 950, label: "MEET A STRANGER", sub: "One unexpected conversation", at: 0.56},
+              {y: 1160, label: "NEW TIMELINE", sub: "Your entire path quietly shifts", at: 0.76}
+            ];
+
+            // Vertical animated gold spine
+            const spineProg = easeOut(clamp01((p - 0.12) / 0.72));
+            ctx.strokeStyle = GOLD;
+            ctx.lineWidth = 6;
+            ctx.shadowColor = GOLD;
+            ctx.shadowBlur = 16;
+            ctx.beginPath();
+            ctx.moveTo(220, 530);
+            ctx.lineTo(220, 530 + (1160 - 530) * spineProg);
+            ctx.stroke();
+            ctx.shadowBlur = 0;
+
+            for (const nd of nodes) {
+              const np = easeOut(clamp01((p - nd.at) / 0.18));
+              if (np <= 0) continue;
+              ctx.save();
+              ctx.globalAlpha = np;
+              ctx.translate((1 - np) * 40, 0);
+
+              ctx.fillStyle = GOLD;
+              ctx.beginPath();
+              ctx.arc(220, nd.y, 16, 0, Math.PI * 2);
+              ctx.fill();
+
+              roundRect(275, nd.y - 62, 680, 124, 24);
+              ctx.fillStyle = "rgba(15,23,42,0.82)";
+              ctx.fill();
+              ctx.strokeStyle = "rgba(245,196,81,0.35)";
+              ctx.lineWidth = 2;
+              ctx.stroke();
+
+              ctx.textAlign = "left";
+              ctx.fillStyle = WHITE;
+              ctx.font = "700 34px 'DejaVu Sans', sans-serif";
+              ctx.fillText(nd.label, 315, nd.y - 8);
+              ctx.fillStyle = SLATE;
+              ctx.font = "500 25px 'DejaVu Sans', sans-serif";
+              ctx.fillText(nd.sub, 315, nd.y + 34);
+              ctx.restore();
+            }
+
+            ctx.restore();
+          }
+
+          // SCENE 4: Habits Compounding (Day 1 -> Day 365)
+          function drawScene4(p, t) {
+            const enter = easeOut(p * 4);
+            const prog = easeOut(clamp01((p - 0.08) / 0.82));
+            ctx.save();
+            ctx.globalAlpha = enter;
+
+            const day = Math.max(1, Math.round(1 + prog * 364));
+            ctx.textAlign = "center";
+            ctx.fillStyle = SLATE;
+            ctx.font = "700 28px 'DejaVu Sans', sans-serif";
+            ctx.fillText("HABIT COMPOUNDING", W/2, 265);
+            ctx.fillStyle = GOLD;
+            ctx.font = "700 84px 'DejaVu Sans Mono', monospace";
+            ctx.fillText(`DAY ${day}`, W/2, 360);
+
+            const gx = 120, gy = 790, gw = 840;
+            // Midline
+            ctx.strokeStyle = "rgba(148,163,184,0.25)";
+            ctx.setLineDash([10, 10]);
+            ctx.lineWidth = 2;
+            ctx.beginPath(); ctx.moveTo(gx, gy); ctx.lineTo(gx + gw, gy); ctx.stroke();
+            ctx.setLineDash([]);
+
+            const steps = Math.max(2, Math.floor(120 * prog));
+
+            // Shaded gap between +1% and -1%
+            ctx.beginPath();
+            for (let i = 0; i <= steps; i++) {
+              const u = i / 120;
+              const px = gx + u * gw;
+              const py = gy - Math.pow(u, 2.3) * 330;
+              if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+            }
+            for (let i = steps; i >= 0; i--) {
+              const u = i / 120;
+              const px = gx + u * gw;
+              const py = gy + Math.pow(u, 1.8) * 260;
+              ctx.lineTo(px, py);
+            }
+            ctx.closePath();
+            ctx.fillStyle = "rgba(245,196,81,0.09)";
+            ctx.fill();
+
+            // Upper gold curve (+1% focus)
+            ctx.strokeStyle = GOLD;
+            ctx.lineWidth = 8;
+            ctx.shadowColor = GOLD;
+            ctx.shadowBlur = 18;
+            ctx.beginPath();
+            let ux = gx, uy = gy;
+            for (let i = 0; i <= steps; i++) {
+              const u = i / 120;
+              ux = gx + u * gw; uy = gy - Math.pow(u, 2.3) * 330;
+              if (i === 0) ctx.moveTo(ux, uy); else ctx.lineTo(ux, uy);
+            }
+            ctx.stroke();
+            ctx.shadowBlur = 0;
+
+            // Lower red curve (-1% skipped)
+            ctx.strokeStyle = RED;
+            ctx.lineWidth = 6;
+            ctx.beginPath();
+            let dx = gx, dy = gy;
+            for (let i = 0; i <= steps; i++) {
+              const u = i / 120;
+              dx = gx + u * gw; dy = gy + Math.pow(u, 1.8) * 260;
+              if (i === 0) ctx.moveTo(dx, dy); else ctx.lineTo(dx, dy);
+            }
+            ctx.stroke();
+
+            // Labels
+            ctx.textAlign = "right";
+            ctx.fillStyle = GOLD;
+            ctx.font = "700 32px 'DejaVu Sans', sans-serif";
+            if (prog > 0.25) ctx.fillText("+1 HR FOCUS DAILY", gx + gw, 435);
+            ctx.fillStyle = RED;
+            if (prog > 0.25) ctx.fillText("1 SKIPPED DAY", gx + gw, 1110);
+
+            ctx.restore();
+          }
+
+          // SCENE 5: Closing Kinetic Finale
+          function drawScene5(p, t) {
+            const enter = easeOut(p * 3.5);
+            ctx.save();
+            ctx.globalAlpha = enter;
+
+            const cx = W/2, cy = 670;
+            // Expanding golden ripples
+            for (let k = 0; k < 4; k++) {
+              const rp = ((t * 0.45 + k * 0.25) % 1);
+              ctx.strokeStyle = `rgba(245,196,81,${(1 - rp) * 0.35})`;
+              ctx.lineWidth = 3;
+              ctx.beginPath();
+              ctx.arc(cx, cy, 80 + rp * 420, 0, Math.PI * 2);
+              ctx.stroke();
+            }
+
+            // Geometric luminous butterfly curve (parametric butterfly!)
+            const flap = 0.85 + 0.15 * Math.sin(t * 4.5);
+            ctx.save();
+            ctx.translate(cx, cy);
+            ctx.scale(flap, 1);
+            ctx.strokeStyle = GOLD;
+            ctx.lineWidth = 4.5;
+            ctx.shadowColor = GOLD;
+            ctx.shadowBlur = 24;
+            ctx.beginPath();
+            const maxTheta = Math.PI * 2 * easeOut(clamp01(p * 1.4));
+            for (let th = 0; th <= maxTheta; th += 0.025) {
+              const r = Math.exp(Math.cos(th)) - 2 * Math.cos(4 * th) - Math.pow(Math.sin(th / 12), 5);
+              const bx = Math.sin(th) * r * 72;
+              const by = -Math.cos(th) * r * 72;
+              if (th === 0) ctx.moveTo(bx, by); else ctx.lineTo(bx, by);
+            }
+            ctx.stroke();
+            ctx.restore();
+
+            // Bold closing headline
+            const tp = easeOut(clamp01((p - 0.25) / 0.35));
+            ctx.save();
+            ctx.globalAlpha = tp;
+            ctx.textAlign = "center";
+            ctx.fillStyle = WHITE;
+            ctx.font = "700 66px 'DejaVu Sans', sans-serif";
+            ctx.fillText("CONTROL THE WINGS.", cx, 1110);
+            ctx.fillStyle = GOLD;
+            ctx.font = "600 32px 'DejaVu Sans', sans-serif";
+            ctx.fillText("THE SMALLEST SHIFT CHANGES EVERYTHING", cx, 1175);
+            ctx.restore();
+
+            ctx.restore();
+          }
+
+          // Karaoke word-by-word gold-highlight captions
+          function drawCaptions(t, scene) {
+            if (!scene || t < scene.start || t > scene.end) return;
+            const words = scene.text.split(/\s+/).filter(Boolean);
+            const weights = words.map(w => Math.max(w.length, 2));
+            const totalW = weights.reduce((a, b) => a + b, 0);
+            const elapsed = (t - scene.start) / Math.max(0.01, scene.end - scene.start);
+
+            let acc = 0, activeIdx = words.length - 1;
+            for (let i = 0; i < words.length; i++) {
+              acc += weights[i] / totalW;
+              if (elapsed <= acc) { activeIdx = i; break; }
+            }
+
+            const chunkIdx = Math.floor(activeIdx / 3);
+            const chunkStart = chunkIdx * 3;
+            const chunkWords = words.slice(chunkStart, chunkStart + 3);
+            const localActive = activeIdx - chunkStart;
+
+            ctx.save();
+            ctx.font = "700 58px 'DejaVu Sans', sans-serif";
+            const spaceW = 20;
+            const widths = chunkWords.map(w => ctx.measureText(w.toUpperCase()).width);
+            const totalLineW = widths.reduce((a, b) => a + b, 0) + spaceW * (chunkWords.length - 1);
+
+            const boxW = Math.min(W - 100, totalLineW + 76);
+            const boxH = 112;
+            const bx = W/2 - boxW/2;
+            const by = 1460;
+
+            roundRect(bx, by, boxW, boxH, 24);
+            ctx.fillStyle = "rgba(7,9,13,0.78)";
+            ctx.fill();
+            ctx.strokeStyle = "rgba(245,196,81,0.28)";
+            ctx.lineWidth = 2;
+            ctx.stroke();
+
+            let wx = W/2 - totalLineW/2;
+            ctx.textAlign = "left";
+            ctx.textBaseline = "middle";
+            for (let i = 0; i < chunkWords.length; i++) {
+              const word = chunkWords[i].toUpperCase();
+              const isAct = (i === localActive);
+              ctx.fillStyle = isAct ? GOLD : WHITE;
+              ctx.shadowColor = isAct ? "rgba(245,196,81,0.55)" : "transparent";
+              ctx.shadowBlur = isAct ? 18 : 0;
+              ctx.fillText(word, wx, by + boxH / 2 + 2);
+              wx += widths[i] + spaceW;
+            }
+            ctx.restore();
+          }
+
+          window.renderFrame = function(t) {
+            drawBackground(t);
+
+            let sceneIdx = 0;
+            for (let i = 0; i < TIMINGS.length; i++) {
+              const nextStart = (i + 1 < TIMINGS.length) ? TIMINGS[i + 1].start : TOTAL_DUR;
+              if (t >= TIMINGS[i].start - 0.35 && t < nextStart) {
+                sceneIdx = i;
+                break;
+              }
+              if (t >= TIMINGS[TIMINGS.length - 1].start) sceneIdx = TIMINGS.length - 1;
+            }
+
+            const sc = TIMINGS[sceneIdx];
+            const nextStart = (sceneIdx + 1 < TIMINGS.length) ? TIMINGS[sceneIdx + 1].start : TOTAL_DUR;
+            const span = Math.max(0.1, nextStart - sc.start);
+            const p = clamp01((t - sc.start) / span);
+
+            const fns = [drawScene0, drawScene1, drawScene2, drawScene3, drawScene4, drawScene5];
+            fns[sceneIdx](p, t);
+            drawCaptions(t, sc);
+          };
+          </script></body></html>
+          '''
+
+          html_out = HTML.replace("__TIMINGS_JSON__", json.dumps(timings)).replace("__TOTAL_DUR__", f"{total_dur:.3f}")
+          with open("canvas.html", "w", encoding="utf-8") as f:
+              f.write(html_out)
+
+          # 4. Render 30 FPS frames via headless Chromium directly into FFmpeg
+          fps = 30
+          total_frames = int(math.ceil(total_dur * fps))
+          print(f"Rendering {total_frames} frames at {fps} FPS...")
+
+          ffmpeg_cmd = [
+              "ffmpeg", "-y",
+              "-f", "image2pipe", "-vcodec", "mjpeg", "-r", str(fps), "-i", "-",
+              "-i", "mix.wav",
+              "-c:v", "libx264", "-preset", "medium", "-crf", "18",
+              "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
+              "-movflags", "+faststart", "-shortest", "butterfly-effect-pro.mp4"
+          ]
+          proc = subprocess.Popen(ffmpeg_cmd, stdin=subprocess.PIPE)
+
+          with sync_playwright() as p:
+              browser = p.chromium.launch()
+              page = browser.new_page(viewport={"width": 1080, "height": 1920})
+              page.goto("file://" + os.path.abspath("canvas.html"))
+              for frame in range(total_frames):
+                  t = frame / float(fps)
+                  page.evaluate(f"window.renderFrame({t:.4f})")
+                  jpg = page.screenshot(type="jpeg", quality=92)
+                  proc.stdin.write(jpg)
+              browser.close()
+
+          proc.stdin.close()
+          ret = proc.wait()
+          if ret != 0:
+              raise RuntimeError(f"FFmpeg failed with exit code {ret}")
+          print("DONE: butterfly-effect-pro.mp4")
+          EOF
+
+      - name: Save PRO video to download
+        uses: actions/upload-artifact@v4
+        with:
+          name: butterfly-effect-pro
+          path: butterfly-effect-pro.mp4
