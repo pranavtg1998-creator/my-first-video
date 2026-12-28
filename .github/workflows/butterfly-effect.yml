@@ -10,56 +10,64 @@ jobs:
       - name: Get my images
         uses: actions/checkout@v4
 
-      - name: Install FFmpeg and fonts
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg fonts-dejavu-core
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
 
-      - name: Install AI Voiceover tool
-        run: pip install edge-tts
+      - name: Install FFmpeg, fonts, and espeak-ng
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg fonts-dejavu-core espeak-ng
 
-      - name: Generate AI Voiceover, Captions, and 1-Min Video
+      - name: Install Kokoro offline AI voice
+        run: pip install kokoro-onnx soundfile numpy
+
+      - name: Download Kokoro voice model
+        run: |
+          curl -fL -o kokoro-v1.0.onnx https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.1/kokoro-v1.0.fp16.onnx
+          curl -fL -o voices-v1.0.bin https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.1/voices-v1.0.bin
+
+      - name: Generate Kokoro Voiceover, Captions, and 1-Min Video
         run: |
           python3 - << 'EOF'
-          import asyncio, subprocess, json, edge_tts
+          import subprocess
+          import numpy as np
+          import soundfile as sf
+          from kokoro_onnx import Kokoro
 
-          SCRIPT = (
-              "In 1961, a meteorologist rounded one tiny number on a computer, "
-              "from 0.506127 to 0.506. That invisible change completely rewrote the entire weather forecast. "
-              "Edward Lorenz had just discovered the Butterfly Effect: "
-              "the idea that a microscopic shift today can trigger a massive, unpredictable storm weeks later. "
-              "Most people think big outcomes require big moments. "
-              "In reality, complex systems don't work like straight lines. Small causes multiply over time. "
-              "Leave your house thirty seconds late, and you miss a train, meet a different stranger, "
-              "or avoid an accident you never even knew was coming. "
-              "The same rule shapes your habits. One skipped day feels harmless. "
-              "One extra hour of focus feels tiny. Yet both quietly bend your entire future. "
-              "You can't control the storm a month from now. "
-              "You only control the small wings you flap today. Choose them carefully."
-          )
+          SCENES = [
+              "In 1961, a meteorologist rounded one tiny number on a computer, from 0.506127 to 0.506. That invisible change rewrote the entire weather forecast.",
+              "Edward Lorenz had just discovered the Butterfly Effect: the idea that one microscopic shift today...",
+              "...can trigger a massive, unpredictable storm weeks later.",
+              "Most people think big outcomes require big moments. In reality, complex systems don't move in straight lines. Small causes multiply over time.",
+              "Leave your house thirty seconds late, and you miss a train, meet a different stranger, or avoid an accident you never knew was coming.",
+              "The same rule shapes your habits. One skipped day feels harmless. One extra hour of focus feels tiny.",
+              "Yet both quietly bend your entire future onto a completely different path.",
+              "You can't control the storm a month from now. You only control the small wings you flap today. Choose them carefully."
+          ]
 
-          async def make_voice():
-              try:
-                  comm = edge_tts.Communicate(SCRIPT, voice="en-US-AndrewNeural", rate="+5%", boundary="WordBoundary")
-              except TypeError:
-                  comm = edge_tts.Communicate(SCRIPT, voice="en-US-AndrewNeural", rate="+5%")
-              words = []
-              with open("voiceover.mp3", "wb") as f:
-                  async for chunk in comm.stream():
-                      if chunk["type"] == "audio":
-                          f.write(chunk["data"])
-                      elif chunk["type"] in ("WordBoundary", "SentenceBoundary"):
-                          start = chunk["offset"] / 1e7
-                          dur = chunk["duration"] / 1e7
-                          words.append((start, start + dur, chunk["text"]))
-              return words
+          kokoro = Kokoro("kokoro-v1.0.onnx", "voices-v1.0.bin")
+          sample_rate = 24000
+          lead_in = 0.30
+          pause_gap = 0.25
 
-          words = asyncio.run(make_voice())
+          audio_parts = [np.zeros(int(lead_in * sample_rate), dtype=np.float32)]
+          scene_timings = []
+          cursor = lead_in
 
-          probe = subprocess.check_output([
-              "ffprobe", "-v", "error", "-show_entries", "format=duration",
-              "-of", "default=noprint_wrappers=1:nokey=1", "voiceover.mp3"
-          ]).decode().strip()
-          audio_dur = float(probe)
-          print(f"Audio duration: {audio_dur:.2f}s, timing chunks: {len(words)}")
+          for idx, text in enumerate(SCENES):
+              samples, sr = kokoro.create(text, voice="am_michael", speed=1.05, lang="en-us")
+              sample_rate = sr
+              dur = len(samples) / float(sr)
+              scene_timings.append((cursor, cursor + dur, text))
+              audio_parts.append(samples.astype(np.float32))
+              audio_parts.append(np.zeros(int(pause_gap * sr), dtype=np.float32))
+              cursor += dur + pause_gap
+
+          audio_parts.append(np.zeros(int(0.6 * sample_rate), dtype=np.float32))
+          full_audio = np.concatenate(audio_parts)
+          sf.write("voiceover.wav", full_audio, sample_rate)
+          total_audio_dur = len(full_audio) / float(sample_rate)
+          print(f"Generated Kokoro voiceover: {total_audio_dur:.2f}s")
 
           def fmt_ass(t):
               h = int(t // 3600)
@@ -80,34 +88,42 @@ jobs:
           Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
           """
 
-          # Group into punchy 3-word captions synced with 0.3s audio lead-in
-          lines = []
-          delay = 0.30
-          if words:
-              group_size = 3
-              for i in range(0, len(words), group_size):
-                  grp = words[i:i+group_size]
-                  st = grp[0][0] + delay
-                  en = grp[-1][1] + delay
-                  txt = " ".join(w[2] for w in grp).replace("\n", " ").strip()
-                  if txt:
-                      lines.append(f"Dialogue: 0,{fmt_ass(st)},{fmt_ass(en)},Default,,0,0,0,,{txt}")
+          # Build snappy 3-word synced captions for each spoken scene
+          dialogue_lines = []
+          for start_t, end_t, text in scene_timings:
+              words = text.replace("...", "").split()
+              chunks = [" ".join(words[i:i+3]) for i in range(0, len(words), 3)]
+              weights = [max(len(c), 1) for c in chunks]
+              total_w = sum(weights)
+              t_cur = start_t
+              span = end_t - start_t
+              for chunk, w in zip(chunks, weights):
+                  c_dur = span * (w / total_w)
+                  dialogue_lines.append(
+                      f"Dialogue: 0,{fmt_ass(t_cur)},{fmt_ass(t_cur + c_dur)},Default,,0,0,0,,{chunk}"
+                  )
+                  t_cur += c_dur
 
           with open("captions.ass", "w", encoding="utf-8") as f:
-              f.write(ass_header + "\n".join(lines) + "\n")
+              f.write(ass_header + "\n".join(dialogue_lines) + "\n")
 
-          # Build 8 smooth 30fps zoom clips matching total audio length
-          fade = 0.4
+          # Render 8 smooth 30fps zoom clips aligned to each spoken scene
+          fade = 0.35
           fps = 30
-          scene_dur = (audio_dur + 0.8 + 7 * fade) / 8.0
-          frames = int(round(scene_dur * fps))
-          actual_clip_dur = frames / float(fps)
+          clip_durs = []
 
-          for i in range(1, 9):
-              if i % 2 == 1:
-                  z_expr = f"1.0+0.12*on/{frames}"
+          for idx, (start_t, end_t, _) in enumerate(scene_timings):
+              seg_dur = (end_t - start_t) + pause_gap
+              if idx == 0:
+                  target_dur = lead_in + seg_dur + fade / 2.0
+              elif idx == len(scene_timings) - 1:
+                  target_dur = seg_dur + fade / 2.0 + 0.6
               else:
-                  z_expr = f"1.12-0.12*on/{frames}"
+                  target_dur = seg_dur + fade
+              frames = max(int(round(target_dur * fps)), 30)
+              clip_durs.append(frames / float(fps))
+
+              z_expr = f"1.0+0.12*on/{frames}" if idx % 2 == 0 else f"1.12-0.12*on/{frames}"
               vf = (
                   f"scale=1620:2880:force_original_aspect_ratio=increase,"
                   f"crop=1620:2880,"
@@ -115,31 +131,33 @@ jobs:
                   f"format=yuv420p"
               )
               subprocess.run([
-                  "ffmpeg", "-y", "-i", f"scene{i}.png",
+                  "ffmpeg", "-y", "-i", f"scene{idx+1}.png",
                   "-vf", vf, "-c:v", "libx264", "-preset", "fast", "-crf", "18",
-                  f"clip{i}.mp4"
+                  f"clip{idx+1}.mp4"
               ], check=True)
 
-          # Crossfade all 8 clips + burn captions + mix voiceover
+          # Crossfade clips + burn captions + add Kokoro voiceover
           inputs = []
           for i in range(1, 9):
               inputs += ["-i", f"clip{i}.mp4"]
-          inputs += ["-i", "voiceover.mp3"]
+          inputs += ["-i", "voiceover.wav"]
 
           fc = []
           prev = "[0:v]"
+          cum = clip_durs[0]
           for i in range(1, 8):
-              offset = i * (actual_clip_dur - fade)
+              offset = cum - fade
               nxt = f"[v{i}]"
               fc.append(f"{prev}[{i}:v]xfade=transition=fade:duration={fade}:offset={offset:.3f}{nxt}")
               prev = nxt
+              cum = offset + clip_durs[i]
+
           fc.append(f"{prev}ass=captions.ass[outv]")
-          fc.append("[8:a]adelay=300|300,apad[outa]")
 
           subprocess.run([
               "ffmpeg", "-y", *inputs,
               "-filter_complex", ";".join(fc),
-              "-map", "[outv]", "-map", "[outa]",
+              "-map", "[outv]", "-map", "8:a",
               "-c:v", "libx264", "-preset", "medium", "-crf", "18",
               "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
               "-movflags", "+faststart", "-shortest", "butterfly-effect.mp4"
