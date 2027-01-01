@@ -1,0 +1,589 @@
+name: 3D Isometric Story — The Impossible Vault
+
+on:
+  workflow_dispatch:
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Get repo files (music.mp3)
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install FFmpeg and espeak-ng
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg espeak-ng fonts-dejavu-core
+
+      - name: Install Kokoro and Playwright
+        run: |
+          pip install kokoro-onnx soundfile numpy playwright
+          playwright install chromium
+          playwright install-deps chromium
+
+      - name: Download Three.js, Kokoro model, and fonts
+        run: |
+          curl -fL -o three.min.js https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js
+          curl -fL -o kokoro-v1.0.onnx https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.1/kokoro-v1.0.fp16.onnx
+          curl -fL -o voices-v1.0.bin https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.1/voices-v1.0.bin
+          curl -fL -o Montserrat.ttf "https://raw.githubusercontent.com/google/fonts/main/ofl/montserrat/Montserrat%5Bwght%5D.ttf" || true
+          curl -fL -o JetBrainsMono.ttf "https://raw.githubusercontent.com/google/fonts/main/ofl/jetbrainsmono/JetBrainsMono%5Bwght%5D.ttf" || true
+
+      - name: Render 3D Isometric Video
+        run: |
+          python3 - << 'EOF'
+          import json, math, os, subprocess
+          import numpy as np
+          import soundfile as sf
+          from kokoro_onnx import Kokoro
+          from playwright.sync_api import sync_playwright
+
+          BEATS_SPEC = [
+              {"shot": "overview", "tag": "01 / THE IMPOSSIBLE VAULT", "badge": "$100,000,000", "sub": "ZERO ALARMS TRIGGERED",
+               "text": "In 2003, thieves walked out of an impossible vault with 100 million dollars, and triggered zero alarms."},
+              {"shot": "vault",    "tag": "02 / FLOOR -2 · ANTWERP",   "badge": "10 LAYERS",     "sub": "100 MILLION COMBINATIONS",
+               "text": "Two floors beneath Belgium's Diamond Center sat a steel vault guarded by ten layers of security, seismic sensors, and a 100 million combination lock."},
+              {"shot": "infrared", "tag": "03 / HEAT & MOTION SENSOR", "badge": "BLINDED",       "sub": "ORDINARY HAIRSPRAY",
+               "text": "To beat the infrared heat detector, they didn't use sci-fi tech. They sprayed ordinary hairspray across the lens, blinding it in seconds."},
+              {"shot": "magnet",   "tag": "04 / MAGNETIC DOOR SEAL",   "badge": "BYPASSED",      "sub": "ALUMINUM PLATE TRICK",
+               "text": "Next was the magnetic seal on the vault door. They unscrewed the bolts and taped both magnets to an aluminum plate, tricking the alarm into thinking the door stayed shut."},
+              {"shot": "open",     "tag": "05 / BREACH · 02:18 AM",    "badge": "123 BOXES",     "sub": "EMPTIED IN SILENCE",
+               "text": "As the three-ton steel door swung open in total silence, they emptied 123 safety deposit boxes and vanished into the night."},
+              {"shot": "evidence", "tag": "06 / ONE FATAL MISTAKE",    "badge": "EVIDENCE #01",  "sub": "HALF-EATEN SANDWICH",
+               "text": "It was the cleanest heist in history. Until the mastermind threw a half-eaten salami sandwich into a nearby forest, leaving his DNA right on it."},
+              {"shot": "finale",   "tag": "07 / CASE CLOSED",          "badge": "CAUGHT.",       "sub": "ONE FORGOTTEN LUNCH",
+               "text": "Ten layers of billion-dollar security couldn't stop him. One forgotten lunch did."}
+          ]
+
+          # 1. Generate Kokoro AI voiceover
+          kokoro = Kokoro("kokoro-v1.0.onnx", "voices-v1.0.bin")
+          sr = 24000
+          lead_in = 0.25
+          gap = 0.22
+
+          voice_parts = [np.zeros(int(lead_in * sr), dtype=np.float32)]
+          beats = []
+          cursor = lead_in
+
+          for spec in BEATS_SPEC:
+              samples, sr = kokoro.create(spec["text"], voice="am_michael", speed=1.10, lang="en-us")
+              dur = len(samples) / float(sr)
+              beats.append({
+                  "start": round(cursor, 3),
+                  "end": round(cursor + dur, 3),
+                  "shot": spec["shot"],
+                  "tag": spec["tag"],
+                  "badge": spec["badge"],
+                  "sub": spec["sub"],
+                  "text": spec["text"]
+              })
+              voice_parts.append(samples.astype(np.float32))
+              voice_parts.append(np.zeros(int(gap * sr), dtype=np.float32))
+              cursor += dur + gap
+
+          voice_parts.append(np.zeros(int(1.0 * sr), dtype=np.float32))
+          voice = np.concatenate(voice_parts)
+          total_dur = len(voice) / float(sr)
+          voice = (voice / (np.max(np.abs(voice)) + 1e-6)) * 0.90
+          n = len(voice)
+          print(f"3D Isometric voiceover ready: {total_dur:.2f}s")
+
+          # 2. Mix auto-ducked music.mp3 (or dark thriller fallback) + documentary SFX
+          if os.path.exists("music.mp3"):
+              subprocess.run([
+                  "ffmpeg", "-y", "-stream_loop", "-1", "-i", "music.mp3",
+                  "-t", f"{total_dur:.3f}", "-ar", str(sr), "-ac", "1", "music_24k.wav"
+              ], check=True)
+              music, _ = sf.read("music_24k.wav", dtype="float32")
+              music = np.pad(music, (0, max(0, n - len(music))))[:n]
+              music = music / (np.max(np.abs(music)) + 1e-6)
+          else:
+              t_arr = np.linspace(0, total_dur, n, endpoint=False, dtype=np.float32)
+              music = (0.5 * np.sin(2 * np.pi * 65.4 * t_arr) + 0.3 * np.sin(2 * np.pi * 98.0 * t_arr)).astype(np.float32)
+
+          win = int(0.28 * sr)
+          v_env = np.convolve(np.abs(voice), np.ones(win, dtype=np.float32) / win, mode="same")
+          speaking = np.clip(v_env / 0.08, 0.0, 1.0)
+          duck = 0.24 - 0.13 * speaking
+          fade_n = int(1.2 * sr)
+          m_env = np.ones(n, dtype=np.float32)
+          m_env[:fade_n] = np.linspace(0.2, 1.0, fade_n)
+          m_env[-fade_n:] = np.linspace(1.0, 0.0, fade_n)
+          bed = music * duck * m_env
+
+          rng = np.random.default_rng(19)
+          sfx = np.zeros(n, dtype=np.float32)
+
+          def add_boom(at_s, g=0.42):
+              i0 = int(max(0, at_s) * sr); plen = int(0.65 * sr)
+              if i0 + plen >= n: return
+              pt = np.linspace(0, 0.65, plen, dtype=np.float32)
+              ph = 2 * np.pi * np.cumsum(130.0 * np.exp(-pt * 7.0) + 34.0) / sr
+              sfx[i0:i0+plen] += np.sin(ph) * np.exp(-pt * 5.0) * g
+
+          def add_whoosh(at_s, g=0.14):
+              i0 = int(max(0, at_s - 0.12) * sr); plen = int(0.26 * sr)
+              if i0 + plen >= n: return
+              pt = np.linspace(0, 1, plen, dtype=np.float32)
+              sm = np.convolve(rng.normal(0, 1, plen).astype(np.float32), np.ones(18, dtype=np.float32)/18.0, mode="same")
+              sfx[i0:i0+plen] += sm * (np.sin(np.pi * pt) ** 1.6) * g
+
+          def add_sonar(at_s, g=0.16):
+              i0 = int(max(0, at_s) * sr); plen = int(0.18 * sr)
+              if i0 + plen >= n: return
+              pt = np.linspace(0, 0.18, plen, dtype=np.float32)
+              sfx[i0:i0+plen] += np.sin(2 * np.pi * 1180.0 * pt) * np.exp(-pt * 24.0) * g
+
+          add_boom(0.06, 0.48)
+          for idx, b in enumerate(beats):
+              if idx > 0:
+                  add_whoosh(b["start"], 0.15)
+              if b["shot"] in ("open", "evidence", "finale"):
+                  add_boom(b["start"], 0.34)
+              if b["shot"] in ("infrared", "magnet", "evidence"):
+                  add_sonar(b["start"] + 0.35, 0.15)
+
+          mix = np.tanh((voice + bed + sfx) * 1.05) * 0.93
+          sf.write("mix_iso.wav", mix, sr)
+
+          # 3. Write Three.js 3D Isometric Cutaway Vault + Documentary HUD HTML
+          HTML = r'''<!DOCTYPE html>
+          <html><head><meta charset="utf-8"><style>
+          @font-face { font-family: 'BrandSans'; src: url('Montserrat.ttf') format('truetype'); font-weight: 100 900; }
+          @font-face { font-family: 'BrandMono'; src: url('JetBrainsMono.ttf') format('truetype'); font-weight: 100 900; }
+          *{margin:0;padding:0;box-sizing:border-box}
+          body{width:1080px;height:1920px;overflow:hidden;background:#070B12;position:relative}
+          #gl,#hud{position:absolute;top:0;left:0;width:1080px;height:1920px;display:block}
+          </style></head><body>
+          <canvas id="gl" width="1080" height="1920"></canvas>
+          <canvas id="hud" width="1080" height="1920"></canvas>
+          <script src="three.min.js"></script>
+          <script>
+          const BEATS = __BEATS_JSON__;
+          const TOTAL_DUR = __TOTAL_DUR__;
+          const W = 1080, H = 1920;
+          const SANS = "'BrandSans', 'DejaVu Sans', sans-serif";
+          const MONO = "'BrandMono', 'DejaVu Sans Mono', monospace";
+          const GOLD = "#F5C451", CYAN = "#38BDF8", RED = "#F87171", WHITE = "#F8FAFC", SLATE = "#94A3B8";
+
+          // --- THREE.JS 3D ISOMETRIC VAULT SCENE ---
+          const renderer = new THREE.WebGLRenderer({
+            canvas: document.getElementById("gl"),
+            antialias: true,
+            preserveDrawingBuffer: true
+          });
+          renderer.setSize(W, H, false);
+          renderer.setPixelRatio(1);
+          renderer.setClearColor(0x070B12, 1);
+
+          const scene = new THREE.Scene();
+          scene.fog = new THREE.FogExp2(0x070B12, 0.022);
+
+          // Low-FOV cinematic isometric-feel perspective camera
+          const camera = new THREE.PerspectiveCamera(30, W / H, 0.1, 120);
+
+          // Moody crime-scene lighting
+          scene.add(new THREE.AmbientLight(0x3B5978, 0.85));
+          const keyLight = new THREE.DirectionalLight(0x93C5FD, 1.35);
+          keyLight.position.set(10, 18, 12);
+          scene.add(keyLight);
+
+          const rimLight = new THREE.DirectionalLight(0xF5C451, 0.9);
+          rimLight.position.set(-12, 8, -10);
+          scene.add(rimLight);
+
+          const vaultGlow = new THREE.PointLight(0x38BDF8, 1.8, 18);
+          vaultGlow.position.set(0, 4.5, 0);
+          scene.add(vaultGlow);
+
+          const alertLight = new THREE.PointLight(0xEF4444, 0.0, 14);
+          alertLight.position.set(-3.2, 4.2, -3.2);
+          scene.add(alertLight);
+
+          // Helper to add architectural edge-highlighted boxes
+          function addBlock(parent, w, h, d, color, x, y, z, edgeColor=0x38BDF8, edgeOp=0.18) {
+            const geo = new THREE.BoxGeometry(w, h, d);
+            const mat = new THREE.MeshStandardMaterial({ color, roughness: 0.65, metalness: 0.35 });
+            const mesh = new THREE.Mesh(geo, mat);
+            mesh.position.set(x, y, z);
+            if (edgeOp > 0) {
+              const edges = new THREE.LineSegments(
+                new THREE.EdgesGeometry(geo),
+                new THREE.LineBasicMaterial({ color: edgeColor, transparent: true, opacity: edgeOp })
+              );
+              mesh.add(edges);
+            }
+            parent.add(mesh);
+            return mesh;
+          }
+
+          const vaultGroup = new THREE.Group();
+          scene.add(vaultGroup);
+
+          // Isometric concrete floor + subtle architectural grid
+          addBlock(vaultGroup, 10.5, 0.5, 10.5, 0x131B29, 0, -0.25, 0, 0x38BDF8, 0.35);
+          const grid = new THREE.GridHelper(10, 10, 0x26415E, 0x18263A);
+          grid.position.y = 0.02;
+          vaultGroup.add(grid);
+
+          // Back-left and back-right thick cutaway concrete walls
+          addBlock(vaultGroup, 10.5, 5.2, 0.6, 0x182234, 0, 2.6, -5.0, 0x38BDF8, 0.25);
+          addBlock(vaultGroup, 0.6, 5.2, 10.5, 0x151E2E, -5.0, 2.6, 0, 0x38BDF8, 0.25);
+
+          // Bank of metallic safety deposit boxes along back-right wall
+          const boxes = [];
+          for (let r = 0; r < 5; r++) {
+            for (let c = 0; c < 6; c++) {
+              const bx = -2.2 + c * 1.15;
+              const by = 0.65 + r * 0.78;
+              const m = addBlock(vaultGroup, 1.02, 0.66, 0.55, 0x243247, bx, by, -4.4, 0xF5C451, 0.22);
+              boxes.push(m);
+            }
+          }
+
+          // Steel Vault Door (hinged pivot on left wall!)
+          const doorPivot = new THREE.Group();
+          doorPivot.position.set(-4.65, 2.2, -1.6);
+          vaultGroup.add(doorPivot);
+          const doorSlab = addBlock(doorPivot, 0.45, 4.0, 2.8, 0x334155, 0, 0, 1.4, 0x94A3B8, 0.55);
+
+          // Vault locking wheel
+          const wheelGroup = new THREE.Group();
+          wheelGroup.position.set(0.32, 0, 1.4);
+          doorPivot.add(wheelGroup);
+          const ring = new THREE.Mesh(
+            new THREE.TorusGeometry(0.68, 0.09, 12, 32),
+            new THREE.MeshStandardMaterial({ color: 0xF5C451, metalness: 0.85, roughness: 0.25 })
+          );
+          ring.rotation.y = Math.PI / 2;
+          wheelGroup.add(ring);
+          for (let k = 0; k < 4; k++) {
+            const spoke = new THREE.Mesh(
+              new THREE.CylinderGeometry(0.04, 0.04, 1.32, 8),
+              new THREE.MeshStandardMaterial({ color: 0xCBD5E1, metalness: 0.8, roughness: 0.2 })
+            );
+            spoke.rotation.x = (k * Math.PI) / 4;
+            wheelGroup.add(spoke);
+          }
+
+          // Magnetic Door Seal (glowing blue/gold dual blocks at top of door frame)
+          const magFrame = addBlock(vaultGroup, 0.28, 0.24, 0.72, 0x38BDF8, -4.55, 4.35, -0.3, 0x7DD3FC, 0.9);
+          const magPlate = addBlock(vaultGroup, 0.14, 0.36, 0.95, 0xF5C451, -4.35, 4.35, -0.3, 0xF5C451, 0.9);
+          magPlate.visible = false;
+
+          // Infrared Heat/Motion Sensor mounted in upper corner + volumetric red scan cone
+          const sensorBox = addBlock(vaultGroup, 0.45, 0.45, 0.45, 0x1E293B, -4.4, 4.5, -4.4, 0xF87171, 0.9);
+          const coneGeo = new THREE.ConeGeometry(2.6, 7.2, 24, 1, true);
+          const coneMat = new THREE.MeshBasicMaterial({
+            color: 0xEF4444, transparent: true, opacity: 0.22, side: THREE.DoubleSide, depthWrite: false
+          });
+          const irCone = new THREE.Mesh(coneGeo, coneMat);
+          irCone.position.set(-2.1, 2.3, -2.1);
+          irCone.rotation.set(0.62, 0, -0.62);
+          vaultGroup.add(irCone);
+
+          // Central diamond table / pedestal with glowing gold diamond cluster
+          addBlock(vaultGroup, 2.2, 1.1, 1.4, 0x1E293B, 1.4, 0.55, 0.8, 0xF5C451, 0.45);
+          const diamond = new THREE.Mesh(
+            new THREE.OctahedronGeometry(0.42, 0),
+            new THREE.MeshStandardMaterial({ color: 0xE0F2FE, emissive: 0x38BDF8, emissiveIntensity: 0.55, metalness: 0.9, roughness: 0.1 })
+          );
+          diamond.position.set(1.4, 1.65, 0.8);
+          vaultGroup.add(diamond);
+
+          // Crime-scene glowing yellow floor evidence markers (1, 2, 3)
+          const markerPos = [[-2.5, 0.12, 1.5], [1.4, 0.12, 2.4], [3.2, 0.12, -1.5]];
+          const markers = markerPos.map(([mx, my, mz]) => {
+            const m = addBlock(vaultGroup, 0.36, 0.26, 0.36, 0xF5C451, mx, my, mz, 0xFFFFFF, 0.8);
+            return m;
+          });
+
+          // Evidence #01 Finale Spotlight (glowing evidence marker + amber crime-scene ring)
+          const evidenceGroup = new THREE.Group();
+          evidenceGroup.visible = false;
+          scene.add(evidenceGroup);
+          addBlock(evidenceGroup, 8.5, 0.4, 8.5, 0x0F1722, 0, -0.2, 0, 0xF5C451, 0.35);
+          const evGrid = new THREE.GridHelper(8, 8, 0xF5C451, 0x1E293B);
+          evGrid.position.y = 0.02;
+          evidenceGroup.add(evGrid);
+          // Stylized evidence tent + glowing DNA helix strand rising from it!
+          const tent = addBlock(evidenceGroup, 1.1, 1.2, 0.8, 0xF5C451, 0, 0.6, 0, 0xFFFFFF, 0.9);
+          const dnaGroup = new THREE.Group();
+          dnaGroup.position.set(0, 1.8, 0);
+          evidenceGroup.add(dnaGroup);
+          for (let i = 0; i < 18; i++) {
+            const y = i * 0.22;
+            const ang = i * 0.55;
+            const r = 0.72;
+            const b1 = new THREE.Mesh(
+              new THREE.SphereGeometry(0.08, 10, 10),
+              new THREE.MeshBasicMaterial({ color: 0x38BDF8 })
+            );
+            b1.position.set(Math.cos(ang)*r, y, Math.sin(ang)*r);
+            dnaGroup.add(b1);
+            const b2 = new THREE.Mesh(
+              new THREE.SphereGeometry(0.08, 10, 10),
+              new THREE.MeshBasicMaterial({ color: 0xF5C451 })
+            );
+            b2.position.set(-Math.cos(ang)*r, y, -Math.sin(ang)*r);
+            dnaGroup.add(b2);
+          }
+
+          // Floating 3D atmospheric dust
+          const pGeo = new THREE.BufferGeometry();
+          const pArr = new Float32Array(120 * 3);
+          for (let i = 0; i < 120; i++) {
+            pArr[i*3] = ((i * 7.3) % 14) - 7;
+            pArr[i*3+1] = ((i * 3.1) % 7);
+            pArr[i*3+2] = ((i * 5.7) % 14) - 7;
+          }
+          pGeo.setAttribute("position", new THREE.BufferAttribute(pArr, 3));
+          const dustPts = new THREE.Points(pGeo, new THREE.PointsMaterial({ color: 0xF5C451, size: 0.08, transparent: true, opacity: 0.45 }));
+          scene.add(dustPts);
+
+          // --- 2D DOCUMENTARY HUD OVERLAY ---
+          const hud = document.getElementById("hud");
+          const ctx = hud.getContext("2d");
+          const clamp01 = v => Math.max(0, Math.min(1, v));
+          const easeOut = v => 1 - Math.pow(1 - clamp01(v), 3);
+          const easeOutBack = v => { const x=clamp01(v), c1=1.70158, c3=c1+1; return 1 + c3*Math.pow(x-1,3) + c1*Math.pow(x-1,2); };
+          function rr(x, y, w, h, r) { ctx.beginPath(); ctx.roundRect(x, y, w, h, r); }
+
+          function drawHUD(t, beat, p, frame) {
+            ctx.clearRect(0, 0, W, H);
+
+            // Subtle cinema vignette
+            const vg = ctx.createRadialGradient(W/2, H*0.46, 260, W/2, H*0.48, H*0.70);
+            vg.addColorStop(0, "rgba(0,0,0,0)");
+            vg.addColorStop(1, "rgba(4,7,12,0.72)");
+            ctx.fillStyle = vg;
+            ctx.fillRect(0, 0, W, H);
+
+            // Top progress bar
+            ctx.fillStyle = "rgba(255,255,255,0.14)";
+            ctx.fillRect(54, 58, W - 108, 6);
+            ctx.fillStyle = GOLD;
+            ctx.fillRect(54, 58, (W - 108) * clamp01(t / TOTAL_DUR), 6);
+
+            // Fern-style top-left chapter tag + top-right live timecode
+            ctx.textAlign = "left";
+            ctx.fillStyle = SLATE;
+            ctx.font = `700 24px ${MONO}`;
+            ctx.fillText(beat.tag, 54, 118);
+
+            const secs = Math.floor(t);
+            const fmod = frame % 30;
+            const tc = `02:18:${String(secs).padStart(2,"0")}:${String(fmod).padStart(2,"0")}`;
+            ctx.textAlign = "right";
+            ctx.fillStyle = RED;
+            ctx.beginPath(); ctx.arc(W - 235, 110, 7, 0, Math.PI * 2); ctx.fill();
+            ctx.fillStyle = WHITE;
+            ctx.fillText(tc, W - 54, 118);
+
+            // Upper impact badge (pops in cleanly per shot)
+            const bp = easeOutBack(clamp01(p * 3.8));
+            ctx.save();
+            ctx.translate(W/2, 290);
+            ctx.scale(bp, bp);
+            ctx.textAlign = "center";
+            ctx.font = `900 92px ${SANS}`;
+            ctx.fillStyle = WHITE;
+            ctx.shadowColor = "rgba(0,0,0,0.85)"; ctx.shadowBlur = 24;
+            ctx.fillText(beat.badge, 0, 0);
+            ctx.fillStyle = GOLD;
+            ctx.font = `800 30px ${MONO}`;
+            ctx.fillText(beat.sub, 0, 52);
+            ctx.restore();
+
+            // Subtle architectural ruler at bottom
+            ctx.strokeStyle = "rgba(148,163,184,0.30)";
+            ctx.lineWidth = 2;
+            ctx.beginPath(); ctx.moveTo(60, 1790); ctx.lineTo(W - 60, 1790); ctx.stroke();
+            for (let x = 60; x <= W - 60; x += 24) {
+              const th = ((x - 60) % 120 === 0) ? 16 : 8;
+              ctx.beginPath(); ctx.moveTo(x, 1790 - th); ctx.lineTo(x, 1790); ctx.stroke();
+            }
+            ctx.textAlign = "left"; ctx.fillStyle = SLATE; ctx.font = `600 20px ${MONO}`;
+            ctx.fillText(`RECONSTRUCTION · FRAME ${String(frame).padStart(4,"0")}`, 60, 1830);
+            ctx.textAlign = "right";
+            ctx.fillText("3D ISOMETRIC ENGINE", W - 60, 1830);
+
+            // Karaoke gold-pop captions
+            if (t >= beat.start && t <= beat.end) {
+              const words = beat.text.split(/\s+/).filter(Boolean);
+              const weights = words.map(w => Math.max(w.length, 2));
+              const totalW = weights.reduce((a, b) => a + b, 0);
+              const el = (t - beat.start) / Math.max(0.01, beat.end - beat.start);
+              let acc = 0, activeIdx = words.length - 1;
+              for (let i = 0; i < words.length; i++) {
+                acc += weights[i] / totalW;
+                if (el <= acc) { activeIdx = i; break; }
+              }
+              const cs = Math.floor(activeIdx / 3) * 3;
+              const cw = words.slice(cs, cs + 3);
+              const la = activeIdx - cs;
+
+              ctx.save();
+              ctx.font = `800 56px ${SANS}`;
+              const spW = 20;
+              const ws = cw.map(w => ctx.measureText(w.toUpperCase()).width);
+              const lineW = ws.reduce((a, b) => a + b, 0) + spW * (cw.length - 1);
+              const boxW = Math.min(W - 88, lineW + 76);
+              const boxH = 110;
+              const bx = W/2 - boxW/2, by = 1520;
+
+              rr(bx, by, boxW, boxH, 24);
+              ctx.fillStyle = "rgba(7,11,18,0.86)"; ctx.fill();
+              ctx.strokeStyle = "rgba(245,196,81,0.40)"; ctx.lineWidth = 2.5; ctx.stroke();
+
+              let wx = W/2 - lineW/2;
+              ctx.textBaseline = "middle";
+              for (let i = 0; i < cw.length; i++) {
+                const isAct = (i === la);
+                ctx.save();
+                ctx.translate(wx + ws[i]/2, by + boxH/2 + 2);
+                if (isAct) ctx.scale(1.10, 1.10);
+                ctx.textAlign = "center";
+                ctx.fillStyle = isAct ? GOLD : WHITE;
+                ctx.shadowColor = isAct ? "rgba(245,196,81,0.65)" : "transparent";
+                ctx.shadowBlur = isAct ? 18 : 0;
+                ctx.fillText(cw[i].toUpperCase(), 0, 0);
+                ctx.restore();
+                wx += ws[i] + spW;
+              }
+              ctx.restore();
+            }
+          }
+
+          window.renderFrame = function(t, frame) {
+            let idx = 0;
+            for (let i = 0; i < BEATS.length; i++) {
+              const nxt = (i + 1 < BEATS.length) ? BEATS[i + 1].start : TOTAL_DUR;
+              if (t >= (i === 0 ? 0 : BEATS[i].start) && t < nxt) { idx = i; break; }
+              if (t >= BEATS[BEATS.length - 1].start) idx = BEATS.length - 1;
+            }
+            const b = BEATS[idx];
+            const segS = idx === 0 ? 0 : b.start;
+            const segE = (idx + 1 < BEATS.length) ? BEATS[idx + 1].start : TOTAL_DUR;
+            const p = clamp01((t - segS) / Math.max(0.1, segE - segS));
+
+            // Animate 3D scene elements per shot
+            const isEvidence = (b.shot === "evidence" || b.shot === "finale");
+            vaultGroup.visible = !isEvidence;
+            evidenceGroup.visible = isEvidence;
+
+            dustPts.rotation.y = t * 0.06;
+            diamond.rotation.y = t * 1.4;
+            diamond.position.y = 1.65 + Math.sin(t * 2.5) * 0.14;
+            markers.forEach((m, i) => { m.rotation.y = t * 0.9 + i; });
+
+            // Default states
+            irCone.visible = true;
+            coneMat.opacity = 0.20 + 0.08 * Math.sin(t * 6.0);
+            alertLight.intensity = 0.8 + 0.5 * Math.sin(t * 6.0);
+            magPlate.visible = false;
+            doorPivot.rotation.y = 0;
+            wheelGroup.rotation.x = 0;
+
+            if (b.shot === "overview") {
+              const ang = 0.72 + p * 0.28;
+              camera.position.set(Math.cos(ang)*17.5, 13.5 - p*1.5, Math.sin(ang)*17.5);
+              camera.lookAt(0, 1.5, 0);
+            } else if (b.shot === "vault") {
+              wheelGroup.rotation.x = p * Math.PI * 3;
+              camera.position.set(9.5 - p*2.2, 8.2, 9.8 - p*1.8);
+              camera.lookAt(-2.5, 2.2, -0.5);
+            } else if (b.shot === "infrared") {
+              // Hairspray dims & blinds the infrared cone!
+              const fadeIr = 1 - easeOut(clamp01((p - 0.35) / 0.45));
+              coneMat.opacity = 0.28 * fadeIr;
+              alertLight.intensity = 2.2 * fadeIr;
+              camera.position.set(5.5 - p*1.2, 9.0, 5.5 - p*1.2);
+              camera.lookAt(-3.6, 3.6, -3.6);
+            } else if (b.shot === "magnet") {
+              irCone.visible = false;
+              alertLight.intensity = 0;
+              magPlate.visible = p > 0.25;
+              magPlate.position.x = -3.6 - 0.75 * easeOut(clamp01((p - 0.25) / 0.35));
+              camera.position.set(4.5, 8.2, 6.2 - p*1.4);
+              camera.lookAt(-4.3, 4.1, -0.3);
+            } else if (b.shot === "open") {
+              irCone.visible = false;
+              alertLight.intensity = 0;
+              magPlate.visible = true;
+              wheelGroup.rotation.x = Math.PI * 2 * easeOut(p * 1.5);
+              doorPivot.rotation.y = -1.25 * easeOut(clamp01((p - 0.15) / 0.65));
+              // Pull back dramatically as vault door swings open & diamond disappears!
+              diamond.visible = p < 0.72;
+              camera.position.set(11.5 + p*3.5, 11.0 + p*2.0, 12.0 + p*2.5);
+              camera.lookAt(-0.5, 1.8, -0.8);
+            } else if (b.shot === "evidence") {
+              dnaGroup.rotation.y = t * 1.8;
+              tent.rotation.y = 0.35 + p * 0.4;
+              const ang = 0.6 + p * 0.65;
+              camera.position.set(Math.cos(ang)*11.5, 8.5 - p*1.2, Math.sin(ang)*11.5);
+              camera.lookAt(0, 2.0, 0);
+            } else if (b.shot === "finale") {
+              dnaGroup.rotation.y = t * 2.2;
+              const ang = 1.25 + p * 0.55;
+              camera.position.set(Math.cos(ang)*13.5, 10.0 + p*2.0, Math.sin(ang)*13.5);
+              camera.lookAt(0, 1.8, 0);
+            }
+
+            renderer.render(scene, camera);
+            drawHUD(t, b, p, frame);
+          };
+          </script></body></html>
+          '''
+
+          html_out = HTML.replace("__BEATS_JSON__", json.dumps(beats)).replace("__TOTAL_DUR__", f"{total_dur:.3f}")
+          with open("iso.html", "w", encoding="utf-8") as f:
+              f.write(html_out)
+
+          # 4. Render 30 FPS Three.js WebGL frames via SwiftShader directly into FFmpeg
+          fps = 30
+          total_frames = int(math.ceil(total_dur * fps))
+          print(f"Rendering {total_frames} 3D Isometric frames...")
+
+          ffmpeg_cmd = [
+              "ffmpeg", "-y",
+              "-f", "image2pipe", "-vcodec", "mjpeg", "-r", str(fps), "-i", "-",
+              "-i", "mix_iso.wav",
+              "-c:v", "libx264", "-preset", "fast", "-crf", "21",
+              "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
+              "-movflags", "+faststart", "-shortest", "isometric-heist.mp4"
+          ]
+          proc = subprocess.Popen(ffmpeg_cmd, stdin=subprocess.PIPE)
+
+          with sync_playwright() as p:
+              browser = p.chromium.launch(args=[
+                  "--use-gl=angle",
+                  "--use-angle=swiftshader",
+                  "--enable-webgl",
+                  "--ignore-gpu-blocklist"
+              ])
+              page = browser.new_page(viewport={"width": 1080, "height": 1920})
+              page.goto("file://" + os.path.abspath("iso.html"))
+              page.evaluate("() => document.fonts.ready")
+              for frame in range(total_frames):
+                  t = frame / float(fps)
+                  page.evaluate(f"window.renderFrame({t:.4f}, {frame})")
+                  jpg = page.screenshot(type="jpeg", quality=92)
+                  proc.stdin.write(jpg)
+              browser.close()
+
+          proc.stdin.close()
+          ret = proc.wait()
+          if ret != 0:
+              raise RuntimeError(f"FFmpeg failed with exit code {ret}")
+          print("DONE: isometric-heist.mp4")
+          EOF
+
+      - name: Save 3D Isometric video to download
+        uses: actions/upload-artifact@v4
+        with:
+          name: isometric-heist-3d
+          path: isometric-heist.mp4
