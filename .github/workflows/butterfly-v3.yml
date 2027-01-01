@@ -1,0 +1,626 @@
+name: Butterfly Effect V3 (Studio Video + Music)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Get my clips and music
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install FFmpeg and espeak-ng
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg espeak-ng fonts-dejavu-core
+
+      - name: Install Kokoro and Playwright
+        run: |
+          pip install kokoro-onnx soundfile numpy playwright
+          playwright install chromium
+          playwright install-deps chromium
+
+      - name: Download Kokoro model and premium fonts
+        run: |
+          curl -fL -o kokoro-v1.0.onnx https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.1/kokoro-v1.0.fp16.onnx
+          curl -fL -o voices-v1.0.bin https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.1/voices-v1.0.bin
+          curl -fL -o Montserrat.ttf "https://raw.githubusercontent.com/google/fonts/main/ofl/montserrat/Montserrat%5Bwght%5D.ttf" || true
+          curl -fL -o JetBrainsMono.ttf "https://raw.githubusercontent.com/google/fonts/main/ofl/jetbrainsmono/JetBrainsMono%5Bwght%5D.ttf" || true
+
+      - name: Render V3 Studio Video
+        run: |
+          python3 - << 'EOF'
+          import json, math, os, subprocess
+          import numpy as np
+          import soundfile as sf
+          from kokoro_onnx import Kokoro
+          from playwright.sync_api import sync_playwright
+
+          def find_clip(num):
+              for name in (f"clip{num}.mp4", f"clip{num}.mp4.mp4"):
+                  if os.path.exists(name):
+                      return name
+              raise FileNotFoundError(f"Could not find clip{num}.mp4 or clip{num}.mp4.mp4")
+
+          CLIPS = {i: find_clip(i) for i in range(1, 5)}
+          print("Detected clips:", CLIPS)
+
+          BEATS_SPEC = [
+              {"clip": 1, "mode": "hook",     "text": "A 0.000127 typo accidentally broke the future."},
+              {"clip": 3, "mode": "glitch",   "text": "In 1961, meteorologist Edward Lorenz rounded one computer number, from 0.506127 to 0.506."},
+              {"clip": 1, "mode": "error",    "text": "It looked harmless. Yet that invisible shortcut completely destroyed the weather forecast."},
+              {"clip": 4, "mode": "lorenz1",  "text": "He had just uncovered the Butterfly Effect: one microscopic shift today..."},
+              {"clip": 1, "mode": "lorenz2",  "text": "...can unleash an unstoppable storm weeks later."},
+              {"clip": 3, "mode": "linear",   "text": "Here is the trap. Your brain expects straight lines—big results from big moments."},
+              {"clip": 1, "mode": "cascade",  "text": "But reality doesn't work like that. Small causes multiply fast."},
+              {"clip": 2, "mode": "clock",    "text": "Leave your house thirty seconds late..."},
+              {"clip": 2, "mode": "timeline", "text": "...you miss a train, meet a stranger, and step onto a completely different timeline."},
+              {"clip": 3, "mode": "habits",   "text": "Now look at your daily habits. One skipped day feels invisible. One focused hour feels tiny."},
+              {"clip": 4, "mode": "day365",   "text": "Wait 365 days, and those two paths don't even live in the same universe."},
+              {"clip": 4, "mode": "finale",   "text": "You can't control the storm next month. You only control the wings you flap today. Choose them carefully."}
+          ]
+
+          # 1. Generate Kokoro AI voiceover + exact beat timings
+          kokoro = Kokoro("kokoro-v1.0.onnx", "voices-v1.0.bin")
+          sr = 24000
+          lead_in = 0.20
+          gap = 0.16
+
+          voice_parts = [np.zeros(int(lead_in * sr), dtype=np.float32)]
+          beats = []
+          cursor = lead_in
+
+          for spec in BEATS_SPEC:
+              samples, sr = kokoro.create(spec["text"], voice="am_michael", speed=1.12, lang="en-us")
+              dur = len(samples) / float(sr)
+              beats.append({
+                  "start": round(cursor, 3),
+                  "end": round(cursor + dur, 3),
+                  "clip": spec["clip"],
+                  "mode": spec["mode"],
+                  "text": spec["text"]
+              })
+              voice_parts.append(samples.astype(np.float32))
+              voice_parts.append(np.zeros(int(gap * sr), dtype=np.float32))
+              cursor += dur + gap
+
+          tail = 0.90
+          voice_parts.append(np.zeros(int(tail * sr), dtype=np.float32))
+          voice = np.concatenate(voice_parts)
+          total_dur = len(voice) / float(sr)
+          voice = (voice / (np.max(np.abs(voice)) + 1e-6)) * 0.90
+          n = len(voice)
+          print(f"V3 voiceover ready: {total_dur:.2f}s")
+
+          # 2. Load real music.mp3 + auto-duck under voice + layer studio SFX
+          subprocess.run([
+              "ffmpeg", "-y", "-stream_loop", "-1", "-i", "music.mp3",
+              "-t", f"{total_dur:.3f}", "-ar", str(sr), "-ac", "1", "music_24k.wav"
+          ], check=True)
+          music, _ = sf.read("music_24k.wav", dtype="float32")
+          if len(music) < n:
+              music = np.pad(music, (0, n - len(music)))
+          else:
+              music = music[:n]
+          music = music / (np.max(np.abs(music)) + 1e-6)
+
+          # Smooth voice-activity envelope for automatic music ducking
+          win = int(0.28 * sr)
+          voice_env = np.convolve(np.abs(voice), np.ones(win, dtype=np.float32) / win, mode="same")
+          speaking = np.clip(voice_env / 0.08, 0.0, 1.0)
+          duck_gain = 0.24 - 0.13 * speaking  # 0.24 in pauses, 0.11 while speaking
+
+          fade_n = int(1.2 * sr)
+          m_env = np.ones(n, dtype=np.float32)
+          m_env[:fade_n] = np.linspace(0.25, 1.0, fade_n)
+          m_env[-fade_n:] = np.linspace(1.0, 0.0, fade_n)
+          music_bed = music * duck_gain * m_env
+
+          # Procedural impact booms, whooshes, ticks, risers
+          rng = np.random.default_rng(7)
+          sfx = np.zeros(n, dtype=np.float32)
+
+          def add_boom(at_sec, gain=0.45):
+              i0 = int(max(0, at_sec) * sr)
+              plen = int(0.65 * sr)
+              if i0 + plen >= n: return
+              pt = np.linspace(0, 0.65, plen, dtype=np.float32)
+              f_sw = 135.0 * np.exp(-pt * 7.5) + 34.0
+              ph = 2 * np.pi * np.cumsum(f_sw) / sr
+              sfx[i0:i0+plen] += np.sin(ph) * np.exp(-pt * 5.2) * gain
+
+          def add_whoosh(at_sec, gain=0.14):
+              i0 = int(max(0, at_sec - 0.12) * sr)
+              plen = int(0.26 * sr)
+              if i0 + plen >= n: return
+              pt = np.linspace(0, 1, plen, dtype=np.float32)
+              noise = rng.normal(0, 1, plen).astype(np.float32)
+              smooth = np.convolve(noise, np.ones(18, dtype=np.float32) / 18.0, mode="same")
+              sfx[i0:i0+plen] += smooth * (np.sin(np.pi * pt) ** 1.6) * gain
+
+          def add_tick(at_sec, gain=0.18):
+              i0 = int(max(0, at_sec) * sr)
+              plen = int(0.035 * sr)
+              if i0 + plen >= n: return
+              pt = np.linspace(0, 0.035, plen, dtype=np.float32)
+              sfx[i0:i0+plen] += np.sin(2 * np.pi * 1650.0 * pt) * np.exp(-pt * 140.0) * gain
+
+          def add_riser(end_sec, dur=1.0, gain=0.14):
+              i0 = int(max(0, end_sec - dur) * sr)
+              plen = int(dur * sr)
+              if i0 + plen >= n: return
+              pt = np.linspace(0, dur, plen, dtype=np.float32)
+              u = pt / dur
+              f_sw = 110.0 + 380.0 * (u ** 2.2)
+              ph = 2 * np.pi * np.cumsum(f_sw) / sr
+              sfx[i0:i0+plen] += np.sin(ph) * (u ** 2.0) * gain
+
+          add_boom(0.05, gain=0.48)
+          for idx, b in enumerate(beats):
+              if idx > 0:
+                  add_whoosh(b["start"], gain=0.15)
+              if b["mode"] in ("error", "lorenz2", "cascade", "day365", "finale"):
+                  add_boom(b["start"], gain=0.30)
+              if b["mode"] in ("lorenz2", "finale"):
+                  add_riser(b["start"], dur=1.0, gain=0.13)
+              if b["mode"] in ("glitch", "clock", "day365"):
+                  span = b["end"] - b["start"]
+                  for k in range(6):
+                      add_tick(b["start"] + span * (0.1 + 0.13 * k), gain=0.16)
+
+          mix = np.tanh((voice + music_bed + sfx) * 1.05) * 0.93
+          sf.write("mix_v3.wav", mix, sr)
+
+          # 3. Assemble seamless moving 1080x1920 30fps background video (bg_master.mp4)
+          fps = 30
+          concat_lines = []
+          for idx, b in enumerate(beats):
+              seg_start = 0.0 if idx == 0 else b["start"]
+              seg_end = beats[idx + 1]["start"] if idx + 1 < len(beats) else total_dur
+              seg_dur = max(0.2, seg_end - seg_start)
+              clip_file = CLIPS[b["clip"]]
+              out_seg = f"bg_{idx}.mp4"
+              # Vary start offset slightly when reusing a clip so it feels fresh
+              seek_off = (idx * 1.7) % 4.0
+              subprocess.run([
+                  "ffmpeg", "-y", "-stream_loop", "-1", "-ss", f"{seek_off:.2f}",
+                  "-i", clip_file, "-t", f"{seg_dur:.4f}",
+                  "-vf", "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,fps=30,setsar=1,eq=brightness=-0.10:contrast=1.12:saturation=0.85,format=yuv420p",
+                  "-an", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18", out_seg
+              ], check=True)
+              concat_lines.append(f"file '{out_seg}'")
+
+          with open("concat.txt", "w") as f:
+              f.write("\n".join(concat_lines) + "\n")
+
+          subprocess.run([
+              "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", "concat.txt",
+              "-c", "copy", "bg_master.mp4"
+          ], check=True)
+
+          # 4. Transparent HTML5 Canvas HUD + Premium Fonts + Gold Karaoke Captions
+          HTML = r'''<!DOCTYPE html>
+          <html><head><meta charset="utf-8"><style>
+          @font-face {
+            font-family: 'BrandSans';
+            src: url('Montserrat.ttf') format('truetype');
+            font-weight: 100 900;
+          }
+          @font-face {
+            font-family: 'BrandMono';
+            src: url('JetBrainsMono.ttf') format('truetype');
+            font-weight: 100 900;
+          }
+          *{margin:0;padding:0;box-sizing:border-box}
+          html,body{width:1080px;height:1920px;overflow:hidden;background:transparent}
+          canvas{display:block;width:1080px;height:1920px;background:transparent}
+          </style></head><body>
+          <canvas id="c" width="1080" height="1920"></canvas>
+          <script>
+          const BEATS = __BEATS_JSON__;
+          const TOTAL_DUR = __TOTAL_DUR__;
+          const canvas = document.getElementById("c");
+          const ctx = canvas.getContext("2d");
+          const W = 1080, H = 1920;
+
+          const SANS = "'BrandSans', 'DejaVu Sans', sans-serif";
+          const MONO = "'BrandMono', 'DejaVu Sans Mono', monospace";
+          const GOLD = "#F5C451";
+          const CYAN = "#38BDF8";
+          const RED  = "#F87171";
+          const WHITE = "#F8FAFC";
+          const SLATE = "#CBD5E1";
+
+          function buildLorenz(x0, y0, z0, n=2400, dt=0.008) {
+            const pts = [];
+            let x=x0, y=y0, z=z0;
+            const s=10, r=28, b=8/3;
+            for (let i=0; i<n; i++) {
+              const dx = s*(y-x), dy = x*(r-z)-y, dz = x*y - b*z;
+              x += dx*dt; y += dy*dt; z += dz*dt;
+              pts.push([x, y, z]);
+            }
+            return pts;
+          }
+          const LORENZ_A = buildLorenz(0.1, 0.0, 0.0);
+          const LORENZ_B = buildLorenz(0.1008, 0.0, 0.0);
+
+          const DUST = Array.from({length: 45}, (_, i) => ({
+            x: (i * 193.7) % W, y: (i * 289.3) % H,
+            r: 1.2 + (i % 4) * 1.0, sp: 24 + (i % 5) * 10, ph: i * 1.1
+          }));
+
+          const clamp01 = v => Math.max(0, Math.min(1, v));
+          const easeOut = v => 1 - Math.pow(1 - clamp01(v), 3);
+          const easeOutBack = v => {
+            const x = clamp01(v), c1 = 1.70158, c3 = c1 + 1;
+            return 1 + c3 * Math.pow(x - 1, 3) + c1 * Math.pow(x - 1, 2);
+          };
+          function rr(x, y, w, h, r) { ctx.beginPath(); ctx.roundRect(x, y, w, h, r); }
+
+          function drawOverlayFrame(p, t, tintColor) {
+            ctx.clearRect(0, 0, W, H);
+
+            // Cinematic transparent-center vignette so moving footage shines through
+            const vg = ctx.createRadialGradient(W/2, H*0.44, 180, W/2, H*0.48, H*0.72);
+            vg.addColorStop(0, "rgba(5,8,14,0.18)");
+            vg.addColorStop(0.65, "rgba(5,8,14,0.52)");
+            vg.addColorStop(1, "rgba(3,5,10,0.84)");
+            ctx.fillStyle = vg;
+            ctx.fillRect(0, 0, W, H);
+
+            if (tintColor) {
+              ctx.fillStyle = tintColor;
+              ctx.fillRect(0, 0, W, H);
+            }
+
+            // Floating gold bokeh particles
+            for (const d of DUST) {
+              const py = (d.y - t * d.sp + H * 20) % H;
+              const px = d.x + Math.sin(t * 1.1 + d.ph) * 20;
+              const a = 0.16 + 0.14 * Math.sin(t * 2.1 + d.ph);
+              ctx.fillStyle = `rgba(245,196,81,${a.toFixed(3)})`;
+              ctx.beginPath(); ctx.arc(px, py, d.r, 0, Math.PI * 2); ctx.fill();
+            }
+
+            // Quick gold whip-flash on beat cut
+            if (p < 0.07) {
+              const fa = (1 - p / 0.07) * 0.26;
+              ctx.fillStyle = `rgba(245,196,81,${fa.toFixed(3)})`;
+              ctx.fillRect(0, 0, W, H);
+            }
+
+            // Top retention progress bar
+            ctx.fillStyle = "rgba(255,255,255,0.18)";
+            ctx.fillRect(54, 64, W - 108, 7);
+            ctx.fillStyle = GOLD;
+            ctx.fillRect(54, 64, (W - 108) * clamp01(t / TOTAL_DUR), 7);
+          }
+
+          function drawImpactBadge(eyebrow, bigText, subText, accent, p) {
+            const sc = easeOutBack(p * 4.5);
+            ctx.save();
+            ctx.translate(W/2, 760);
+            ctx.scale(sc, sc);
+            ctx.textAlign = "center";
+
+            if (eyebrow) {
+              rr(-255, -210, 510, 58, 29);
+              ctx.fillStyle = "rgba(5,8,14,0.78)";
+              ctx.fill();
+              ctx.strokeStyle = accent; ctx.lineWidth = 2.5; ctx.stroke();
+              ctx.fillStyle = accent;
+              ctx.font = `800 26px ${SANS}`;
+              ctx.fillText(eyebrow, 0, -172);
+            }
+
+            ctx.font = `900 132px ${SANS}`;
+            ctx.fillStyle = "rgba(56,189,248,0.50)"; ctx.fillText(bigText, -5, 10);
+            ctx.fillStyle = "rgba(248,113,113,0.50)"; ctx.fillText(bigText, 5, 10);
+            ctx.fillStyle = WHITE;
+            ctx.shadowColor = accent; ctx.shadowBlur = 34;
+            ctx.fillText(bigText, 0, 10);
+            ctx.shadowBlur = 0;
+
+            if (subText) {
+              ctx.fillStyle = accent;
+              ctx.font = `800 38px ${SANS}`;
+              ctx.shadowColor = "rgba(0,0,0,0.85)"; ctx.shadowBlur = 14;
+              ctx.fillText(subText, 0, 98);
+              ctx.shadowBlur = 0;
+            }
+            ctx.restore();
+          }
+
+          function drawLorenzOverlay(p, t, splitMode) {
+            const startFrac = splitMode ? 0.45 : 0.04;
+            const endFrac = splitMode ? 0.99 : 0.48;
+            const maxIdx = Math.floor((startFrac + p * (endFrac - startFrac)) * (LORENZ_A.length - 1));
+            const rot = t * 0.42;
+            const cosR = Math.cos(rot), sinR = Math.sin(rot);
+            const proj = ([x, y, z]) => [W/2 + (x*cosR - y*sinR)*21.5, 1080 - (z - 8)*18.5];
+
+            function trace(arr, col, lw) {
+              ctx.save();
+              ctx.strokeStyle = col; ctx.lineWidth = lw;
+              ctx.shadowColor = col; ctx.shadowBlur = 20;
+              ctx.beginPath();
+              for (let i = 0; i <= maxIdx; i += 2) {
+                const [sx, sy] = proj(arr[i]);
+                if (i === 0) ctx.moveTo(sx, sy); else ctx.lineTo(sx, sy);
+              }
+              ctx.stroke();
+              const [hx, hy] = proj(arr[maxIdx]);
+              ctx.fillStyle = WHITE;
+              ctx.beginPath(); ctx.arc(hx, hy, 11, 0, Math.PI * 2); ctx.fill();
+              ctx.restore();
+            }
+            trace(LORENZ_A, CYAN, 4.2);
+            trace(LORENZ_B, splitMode ? RED : GOLD, 5.0);
+
+            rr(W/2 - 285, 230, 570, 64, 32);
+            ctx.fillStyle = "rgba(5,8,14,0.80)"; ctx.fill();
+            ctx.strokeStyle = splitMode ? RED : GOLD; ctx.lineWidth = 2.5; ctx.stroke();
+            ctx.textAlign = "center";
+            ctx.fillStyle = splitMode ? RED : GOLD;
+            ctx.font = `800 28px ${MONO}`;
+            ctx.fillText(splitMode ? "CHAOS DIVERGENCE ACTIVE" : "LORENZ ATTRACTOR · LIVE", W/2, 271);
+          }
+
+          function drawHUD(mode, p, t) {
+            if (mode === "hook") {
+              drawImpactBadge("THE 1961 MISTAKE", "0.000127", "BROKE THE FUTURE", RED, p);
+            } else if (mode === "glitch") {
+              const g = clamp01((p - 0.45) / 0.25);
+              rr(80, 480, W - 160, 460, 32);
+              ctx.fillStyle = "rgba(6,10,18,0.82)"; ctx.fill();
+              ctx.strokeStyle = g > 0 ? RED : GOLD; ctx.lineWidth = 3; ctx.stroke();
+
+              ctx.textAlign = "center";
+              ctx.fillStyle = SLATE; ctx.font = `800 28px ${SANS}`;
+              ctx.fillText("1961 · MIT WEATHER COMPUTER", W/2, 565);
+
+              ctx.font = `800 132px ${MONO}`;
+              const w1 = ctx.measureText("0.506").width;
+              const w2 = ctx.measureText("127").width;
+              const sx = W/2 - (w1 + w2 * (1 - g * 0.45)) / 2;
+              ctx.textAlign = "left"; ctx.fillStyle = WHITE;
+              ctx.fillText("0.506", sx, 740);
+              if (g < 0.96) {
+                ctx.save(); ctx.globalAlpha = 1 - g;
+                ctx.fillStyle = g > 0 ? RED : GOLD;
+                ctx.fillText("127", sx + w1 + Math.sin(t * 100) * 10 * g, 740);
+                ctx.restore();
+              }
+              ctx.textAlign = "center";
+              ctx.fillStyle = g > 0.2 ? RED : GOLD;
+              ctx.font = `800 32px ${MONO}`;
+              ctx.fillText(g > 0.2 ? "3 DIGITS DROPPED" : "INPUT LOCKED", W/2, 860);
+            } else if (mode === "error") {
+              drawImpactBadge("FORECAST ERROR", `${Math.round(easeOut(p * 1.4) * 100)}%`, "TOTAL CHAOS", RED, p);
+            } else if (mode === "lorenz1") {
+              drawLorenzOverlay(p, t, false);
+            } else if (mode === "lorenz2") {
+              drawLorenzOverlay(p, t, true);
+            } else if (mode === "linear") {
+              rr(90, 420, W - 180, 620, 32);
+              ctx.fillStyle = "rgba(6,10,18,0.78)"; ctx.fill();
+              ctx.strokeStyle = "rgba(148,163,184,0.38)"; ctx.lineWidth = 2.5; ctx.stroke();
+              ctx.textAlign = "center"; ctx.fillStyle = SLATE;
+              ctx.font = `800 34px ${SANS}`;
+              ctx.fillText("WHAT YOUR BRAIN EXPECTS", W/2, 505);
+              const prog = easeOut(p * 1.3);
+              ctx.strokeStyle = CYAN; ctx.lineWidth = 7; ctx.setLineDash([18, 14]);
+              ctx.beginPath(); ctx.moveTo(170, 930); ctx.lineTo(170 + 740 * prog, 930 - 300 * prog); ctx.stroke();
+              ctx.setLineDash([]);
+            } else if (mode === "cascade") {
+              const mult = Math.round(1 + Math.pow(easeOut(p * 1.25), 2.8) * 999);
+              drawImpactBadge("COMPOUND MULTIPLIER", `${mult.toLocaleString()}x`, "SMALL CAUSES EXPLODE", GOLD, p);
+            } else if (mode === "clock") {
+              const secs = Math.min(30, Math.floor(easeOut(p * 1.4) * 30));
+              drawImpactBadge("ONE TINY DELAY", `08:00:${String(secs).padStart(2, "0")}`, "30 SECONDS LATE", GOLD, p);
+            } else if (mode === "timeline") {
+              const items = [
+                {y: 480, title: "MISS THE TRAIN", at: 0.05},
+                {y: 700, title: "MEET A STRANGER", at: 0.32},
+                {y: 920, title: "NEW TIMELINE", at: 0.60}
+              ];
+              ctx.strokeStyle = GOLD; ctx.lineWidth = 6;
+              ctx.beginPath(); ctx.moveTo(200, 480); ctx.lineTo(200, 480 + 440 * easeOut(p * 1.2)); ctx.stroke();
+              for (const it of items) {
+                const ip = easeOutBack(clamp01((p - it.at) / 0.25));
+                if (ip <= 0.01) continue;
+                ctx.save(); ctx.globalAlpha = clamp01(ip);
+                ctx.fillStyle = GOLD; ctx.beginPath(); ctx.arc(200, it.y, 18, 0, Math.PI * 2); ctx.fill();
+                rr(260, it.y - 56, 700, 112, 24);
+                ctx.fillStyle = "rgba(6,10,18,0.84)"; ctx.fill();
+                ctx.strokeStyle = GOLD; ctx.lineWidth = 2.5; ctx.stroke();
+                ctx.textAlign = "left"; ctx.fillStyle = WHITE;
+                ctx.font = `800 40px ${SANS}`;
+                ctx.fillText(it.title, 305, it.y + 14);
+                ctx.restore();
+              }
+            } else if (mode === "habits") {
+              const prog = easeOut(p * 1.3);
+              rr(80, 500, 435, 360, 28);
+              ctx.fillStyle = "rgba(24,10,14,0.84)"; ctx.fill();
+              ctx.strokeStyle = RED; ctx.lineWidth = 3; ctx.stroke();
+              ctx.textAlign = "center"; ctx.fillStyle = RED; ctx.font = `800 92px ${MONO}`;
+              ctx.fillText("-1%", 297, 680);
+              ctx.fillStyle = WHITE; ctx.font = `800 30px ${SANS}`;
+              ctx.fillText("1 SKIPPED DAY", 297, 765);
+              if (prog > 0.35) {
+                const rp = easeOutBack((prog - 0.35) / 0.65);
+                ctx.save(); ctx.globalAlpha = clamp01(rp);
+                rr(565, 500, 435, 360, 28);
+                ctx.fillStyle = "rgba(18,16,8,0.84)"; ctx.fill();
+                ctx.strokeStyle = GOLD; ctx.lineWidth = 3; ctx.stroke();
+                ctx.fillStyle = GOLD; ctx.font = `800 92px ${MONO}`;
+                ctx.fillText("+1%", 782, 680);
+                ctx.fillStyle = WHITE; ctx.font = `800 30px ${SANS}`;
+                ctx.fillText("1 FOCUSED HOUR", 782, 765);
+                ctx.restore();
+              }
+            } else if (mode === "day365") {
+              const prog = easeOut(p * 1.25);
+              const day = Math.max(1, Math.round(1 + prog * 364));
+              ctx.textAlign = "center"; ctx.fillStyle = GOLD;
+              ctx.font = `900 98px ${MONO}`;
+              ctx.shadowColor = "rgba(0,0,0,0.85)"; ctx.shadowBlur = 18;
+              ctx.fillText(`DAY ${day}`, W/2, 380);
+              ctx.shadowBlur = 0;
+
+              const gx = 110, gy = 790, gw = 860, steps = Math.max(2, Math.floor(100 * prog));
+              ctx.strokeStyle = GOLD; ctx.lineWidth = 9; ctx.shadowColor = GOLD; ctx.shadowBlur = 22;
+              ctx.beginPath();
+              for (let i=0; i<=steps; i++) {
+                const u = i / 100, px = gx + u * gw, py = gy - Math.pow(u, 2.3) * 320;
+                if (i===0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+              }
+              ctx.stroke(); ctx.shadowBlur = 0;
+              ctx.strokeStyle = RED; ctx.lineWidth = 7;
+              ctx.beginPath();
+              for (let i=0; i<=steps; i++) {
+                const u = i / 100, px = gx + u * gw, py = gy + Math.pow(u, 1.8) * 260;
+                if (i===0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+              }
+              ctx.stroke();
+            } else if (mode === "finale") {
+              const cx = W/2, cy = 620, flap = 0.84 + 0.16 * Math.sin(t * 5.0);
+              ctx.save(); ctx.translate(cx, cy); ctx.scale(flap, 1);
+              ctx.strokeStyle = GOLD; ctx.lineWidth = 4.5; ctx.shadowColor = GOLD; ctx.shadowBlur = 26;
+              ctx.beginPath();
+              const maxTh = Math.PI * 2 * easeOut(p * 1.6);
+              for (let th = 0; th <= maxTh; th += 0.025) {
+                const r = Math.exp(Math.cos(th)) - 2 * Math.cos(4 * th) - Math.pow(Math.sin(th / 12), 5);
+                const bx = Math.sin(th) * r * 68, by = -Math.cos(th) * r * 68;
+                if (th === 0) ctx.moveTo(bx, by); else ctx.lineTo(bx, by);
+              }
+              ctx.stroke(); ctx.restore();
+              ctx.textAlign = "center"; ctx.fillStyle = WHITE;
+              ctx.font = `900 74px ${SANS}`;
+              ctx.shadowColor = "rgba(0,0,0,0.9)"; ctx.shadowBlur = 22;
+              ctx.fillText("CONTROL THE WINGS.", cx, 1060);
+              ctx.fillStyle = GOLD; ctx.font = `800 34px ${SANS}`;
+              ctx.fillText("CHOOSE TODAY CAREFULLY", cx, 1125);
+              ctx.shadowBlur = 0;
+            }
+          }
+
+          function drawKaraokeCaptions(t, beat) {
+            if (!beat || t < beat.start || t > beat.end) return;
+            const words = beat.text.replace(/\.\.\./g, "").split(/\s+/).filter(Boolean);
+            const weights = words.map(w => Math.max(w.length, 2));
+            const totalW = weights.reduce((a, b) => a + b, 0);
+            const el = (t - beat.start) / Math.max(0.01, beat.end - beat.start);
+
+            let acc = 0, activeIdx = words.length - 1;
+            for (let i = 0; i < words.length; i++) {
+              acc += weights[i] / totalW;
+              if (el <= acc) { activeIdx = i; break; }
+            }
+            const chunkStart = Math.floor(activeIdx / 3) * 3;
+            const chunkWords = words.slice(chunkStart, chunkStart + 3);
+            const localActive = activeIdx - chunkStart;
+
+            ctx.save();
+            ctx.font = `800 58px ${SANS}`;
+            const spaceW = 22;
+            const widths = chunkWords.map(w => ctx.measureText(w.toUpperCase()).width);
+            const lineW = widths.reduce((a, b) => a + b, 0) + spaceW * (chunkWords.length - 1);
+            const boxW = Math.min(W - 88, lineW + 80);
+            const boxH = 114;
+            const bx = W/2 - boxW/2, by = 1480;
+
+            rr(bx, by, boxW, boxH, 26);
+            ctx.fillStyle = "rgba(5,8,14,0.86)"; ctx.fill();
+            ctx.strokeStyle = "rgba(245,196,81,0.42)"; ctx.lineWidth = 2.5; ctx.stroke();
+
+            let wx = W/2 - lineW/2;
+            ctx.textAlign = "left"; ctx.textBaseline = "middle";
+            for (let i = 0; i < chunkWords.length; i++) {
+              const word = chunkWords[i].toUpperCase();
+              const isAct = (i === localActive);
+              ctx.save();
+              ctx.translate(wx + widths[i]/2, by + boxH/2 + 2);
+              if (isAct) ctx.scale(1.10, 1.10);
+              ctx.textAlign = "center";
+              ctx.fillStyle = isAct ? GOLD : WHITE;
+              ctx.shadowColor = isAct ? "rgba(245,196,81,0.65)" : "rgba(0,0,0,0.85)";
+              ctx.shadowBlur = isAct ? 20 : 8;
+              ctx.fillText(word, 0, 0);
+              ctx.restore();
+              wx += widths[i] + spaceW;
+            }
+            ctx.restore();
+          }
+
+          window.renderFrame = function(t) {
+            let idx = 0;
+            for (let i = 0; i < BEATS.length; i++) {
+              const nxt = (i + 1 < BEATS.length) ? BEATS[i + 1].start : TOTAL_DUR;
+              if (t >= (i === 0 ? 0 : BEATS[i].start) && t < nxt) { idx = i; break; }
+              if (t >= BEATS[BEATS.length - 1].start) idx = BEATS.length - 1;
+            }
+            const b = BEATS[idx];
+            const segStart = idx === 0 ? 0 : b.start;
+            const segEnd = (idx + 1 < BEATS.length) ? BEATS[idx + 1].start : TOTAL_DUR;
+            const p = clamp01((t - segStart) / Math.max(0.1, segEnd - segStart));
+            const tint = (b.mode === "error" || b.mode === "lorenz2") ? "rgba(239,68,68,0.12)" : null;
+
+            drawOverlayFrame(p, t, tint);
+            drawHUD(b.mode, p, t);
+            drawKaraokeCaptions(t, b);
+          };
+          </script></body></html>
+          '''
+
+          html_out = HTML.replace("__BEATS_JSON__", json.dumps(beats)).replace("__TOTAL_DUR__", f"{total_dur:.3f}")
+          with open("canvas_v3.html", "w", encoding="utf-8") as f:
+              f.write(html_out)
+
+          # 5. Composite transparent HUD PNG stream directly over moving bg_master.mp4
+          total_frames = int(math.ceil(total_dur * fps))
+          print(f"Compositing {total_frames} V3 Studio frames over moving video...")
+
+          ffmpeg_cmd = [
+              "ffmpeg", "-y",
+              "-i", "bg_master.mp4",
+              "-f", "image2pipe", "-vcodec", "png", "-r", str(fps), "-i", "-",
+              "-i", "mix_v3.wav",
+              "-filter_complex", "[0:v][1:v]overlay=0:0:shortest=1,format=yuv420p[outv]",
+              "-map", "[outv]", "-map", "2:a",
+              "-c:v", "libx264", "-preset", "fast", "-crf", "22",
+              "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
+              "-movflags", "+faststart", "-shortest", "butterfly-effect-v3.mp4"
+          ]
+          proc = subprocess.Popen(ffmpeg_cmd, stdin=subprocess.PIPE)
+
+          with sync_playwright() as p:
+              browser = p.chromium.launch()
+              page = browser.new_page(viewport={"width": 1080, "height": 1920})
+              page.goto("file://" + os.path.abspath("canvas_v3.html"))
+              page.evaluate("() => document.fonts.ready")
+              for frame in range(total_frames):
+                  t = frame / float(fps)
+                  page.evaluate(f"window.renderFrame({t:.4f})")
+                  png = page.screenshot(type="png", omit_background=True)
+                  proc.stdin.write(png)
+              browser.close()
+
+          proc.stdin.close()
+          ret = proc.wait()
+          if ret != 0:
+              raise RuntimeError(f"FFmpeg failed with exit code {ret}")
+          print("DONE: butterfly-effect-v3.mp4")
+          EOF
+
+      - name: Save V3 Studio video to download
+        uses: actions/upload-artifact@v4
+        with:
+          name: butterfly-effect-v3
+          path: butterfly-effect-v3.mp4
