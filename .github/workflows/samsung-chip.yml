@@ -1,0 +1,540 @@
+name: Dark Tech Empire — Samsung Chip Real Story
+
+on:
+  workflow_dispatch:
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Get repo files (music.mp3)
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install FFmpeg and espeak-ng
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg espeak-ng fonts-dejavu-core
+
+      - name: Install Kokoro and Playwright
+        run: |
+          pip install kokoro-onnx soundfile numpy playwright
+          playwright install chromium
+          playwright install-deps chromium
+
+      - name: Download Three.js, Kokoro model, and fonts
+        run: |
+          curl -fL -o three.min.js https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js
+          curl -fL -o kokoro-v1.0.onnx https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.1/kokoro-v1.0.fp16.onnx
+          curl -fL -o voices-v1.0.bin https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.1/voices-v1.0.bin
+          curl -fL -o Montserrat.ttf "https://raw.githubusercontent.com/google/fonts/main/ofl/montserrat/Montserrat%5Bwght%5D.ttf" || true
+          curl -fL -o JetBrainsMono.ttf "https://raw.githubusercontent.com/google/fonts/main/ofl/jetbrainsmono/JetBrainsMono%5Bwght%5D.ttf" || true
+
+      - name: Render Dark Tech Empire 3D Documentary
+        run: |
+          python3 - << 'EOF'
+          import json, math, os, subprocess
+          import numpy as np
+          import soundfile as sf
+          from kokoro_onnx import Kokoro
+          from playwright.sync_api import sync_playwright
+
+          BEATS_SPEC = [
+              {"shot": "wafer",     "tag": "CHAPTER 01 · 1983",         "badge": "6 MONTHS",     "sub": "JAPAN TOOK 6 YEARS",
+               "text": "Japan took six years to build a 64K memory chip. In 1983, a grocery and TV company called Samsung did it in six months."},
+              {"shot": "tokyo",     "tag": "CHAPTER 02 · TOKYO CALL",   "badge": "$100M+ BET",   "sub": "5 REASONS IT WOULD FAIL",
+               "text": "In February 1983, 73-year-old founder Lee Byung-chul made a secret call from Tokyo, betting over 100 million dollars on semiconductors. Rivals published a report titled Five Reasons Samsung Cannot Succeed."},
+              {"shot": "chip",      "tag": "CHAPTER 03 · THE BLUEPRINT","badge": "64K DRAM",     "sub": "ZERO HELP GIVEN",
+               "text": "Samsung paid Micron in Idaho for a working chip blueprint, but engineers refused to teach them how to build it, treating Korean trainees like spies."},
+              {"shot": "layers",    "tag": "CHAPTER 04 · 309 STEPS",    "badge": "309 STEPS",    "sub": "64 KM NIGHT MARCH",
+               "text": "So Samsung reverse-engineered all 309 manufacturing steps alone. One hundred and seven engineers marched 64 kilometers overnight, working past 11 p.m. every single day."},
+              {"shot": "fab",       "tag": "CHAPTER 05 · GIHEUNG FAB",  "badge": "6 VS 18 MO",   "sub": "IMPOSSIBLE FACTORY",
+               "text": "By November 1983, the chip worked. Next, they built a massive semiconductor plant in just six months instead of eighteen."},
+              {"shot": "empire",    "tag": "CHAPTER 06 · SILICON KING", "badge": "WORLD #1",     "sub": "$235B TECH EMPIRE",
+               "text": "By 1992, Samsung became world number one in memory chips, turning a dried-fish trading firm into a 235-billion-dollar silicon empire."},
+              {"shot": "finale",    "tag": "EPILOGUE · THE LESSON",     "badge": "IMPOSSIBLE.",  "sub": "UNTIL THEY BUILT IT",
+               "text": "Everyone told them it was impossible. They built the future anyway."}
+          ]
+
+          # 1. Generate Kokoro AI voiceover
+          kokoro = Kokoro("kokoro-v1.0.onnx", "voices-v1.0.bin")
+          sr = 24000
+          lead_in = 0.25
+          gap = 0.20
+
+          voice_parts = [np.zeros(int(lead_in * sr), dtype=np.float32)]
+          beats = []
+          cursor = lead_in
+
+          for spec in BEATS_SPEC:
+              samples, sr = kokoro.create(spec["text"], voice="am_michael", speed=1.10, lang="en-us")
+              dur = len(samples) / float(sr)
+              beats.append({
+                  "start": round(cursor, 3),
+                  "end": round(cursor + dur, 3),
+                  "shot": spec["shot"],
+                  "tag": spec["tag"],
+                  "badge": spec["badge"],
+                  "sub": spec["sub"],
+                  "text": spec["text"]
+              })
+              voice_parts.append(samples.astype(np.float32))
+              voice_parts.append(np.zeros(int(gap * sr), dtype=np.float32))
+              cursor += dur + gap
+
+          voice_parts.append(np.zeros(int(1.0 * sr), dtype=np.float32))
+          voice = np.concatenate(voice_parts)
+          total_dur = len(voice) / float(sr)
+          voice = (voice / (np.max(np.abs(voice)) + 1e-6)) * 0.90
+          n = len(voice)
+          print(f"Samsung documentary voiceover ready: {total_dur:.2f}s")
+
+          # 2. Mix auto-ducked music.mp3 + ColdFusion tech-empire SFX
+          if os.path.exists("music.mp3"):
+              subprocess.run([
+                  "ffmpeg", "-y", "-stream_loop", "-1", "-i", "music.mp3",
+                  "-t", f"{total_dur:.3f}", "-ar", str(sr), "-ac", "1", "music_24k.wav"
+              ], check=True)
+              music, _ = sf.read("music_24k.wav", dtype="float32")
+              music = np.pad(music, (0, max(0, n - len(music))))[:n]
+              music = music / (np.max(np.abs(music)) + 1e-6)
+          else:
+              t_arr = np.linspace(0, total_dur, n, endpoint=False, dtype=np.float32)
+              music = (0.5 * np.sin(2 * np.pi * 65.4 * t_arr) + 0.3 * np.sin(2 * np.pi * 98.0 * t_arr)).astype(np.float32)
+
+          win = int(0.28 * sr)
+          v_env = np.convolve(np.abs(voice), np.ones(win, dtype=np.float32) / win, mode="same")
+          speaking = np.clip(v_env / 0.08, 0.0, 1.0)
+          duck = 0.25 - 0.14 * speaking
+          fade_n = int(1.2 * sr)
+          m_env = np.ones(n, dtype=np.float32)
+          m_env[:fade_n] = np.linspace(0.2, 1.0, fade_n)
+          m_env[-fade_n:] = np.linspace(1.0, 0.0, fade_n)
+          bed = music * duck * m_env
+
+          rng = np.random.default_rng(83)
+          sfx = np.zeros(n, dtype=np.float32)
+
+          def add_boom(at_s, g=0.44):
+              i0 = int(max(0, at_s) * sr); plen = int(0.68 * sr)
+              if i0 + plen >= n: return
+              pt = np.linspace(0, 0.68, plen, dtype=np.float32)
+              ph = 2 * np.pi * np.cumsum(140.0 * np.exp(-pt * 7.2) + 36.0) / sr
+              sfx[i0:i0+plen] += np.sin(ph) * np.exp(-pt * 5.0) * g
+
+          def add_whoosh(at_s, g=0.14):
+              i0 = int(max(0, at_s - 0.12) * sr); plen = int(0.26 * sr)
+              if i0 + plen >= n: return
+              pt = np.linspace(0, 1, plen, dtype=np.float32)
+              sm = np.convolve(rng.normal(0, 1, plen).astype(np.float32), np.ones(18, dtype=np.float32)/18.0, mode="same")
+              sfx[i0:i0+plen] += sm * (np.sin(np.pi * pt) ** 1.6) * g
+
+          def add_tick(at_s, g=0.16):
+              i0 = int(max(0, at_s) * sr); plen = int(0.03 * sr)
+              if i0 + plen >= n: return
+              pt = np.linspace(0, 0.03, plen, dtype=np.float32)
+              sfx[i0:i0+plen] += np.sin(2 * np.pi * 1750.0 * pt) * np.exp(-pt * 140.0) * g
+
+          add_boom(0.05, 0.48)
+          for idx, b in enumerate(beats):
+              if idx > 0:
+                  add_whoosh(b["start"], 0.15)
+              if b["shot"] in ("tokyo", "fab", "empire", "finale"):
+                  add_boom(b["start"], 0.34)
+              if b["shot"] in ("layers", "empire"):
+                  span = b["end"] - b["start"]
+                  for k in range(6):
+                      add_tick(b["start"] + span * (0.1 + 0.13 * k), 0.15)
+
+          mix = np.tanh((voice + bed + sfx) * 1.05) * 0.93
+          sf.write("mix_samsung.wav", mix, sr)
+
+          # 3. Three.js Dark Tech Empire Documentary (Warm Bronze/Gold + Silicon Cyan)
+          HTML = r'''<!DOCTYPE html>
+          <html><head><meta charset="utf-8"><style>
+          @font-face { font-family: 'BrandSans'; src: url('Montserrat.ttf') format('truetype'); font-weight: 100 900; }
+          @font-face { font-family: 'BrandMono'; src: url('JetBrainsMono.ttf') format('truetype'); font-weight: 100 900; }
+          *{margin:0;padding:0;box-sizing:border-box}
+          body{width:1080px;height:1920px;overflow:hidden;background:#080605;position:relative}
+          #gl,#hud{position:absolute;top:0;left:0;width:1080px;height:1920px;display:block}
+          </style></head><body>
+          <canvas id="gl" width="1080" height="1920"></canvas>
+          <canvas id="hud" width="1080" height="1920"></canvas>
+          <script src="three.min.js"></script>
+          <script>
+          const BEATS = __BEATS_JSON__;
+          const TOTAL_DUR = __TOTAL_DUR__;
+          const W = 1080, H = 1920;
+          const SANS = "'BrandSans', 'DejaVu Sans', sans-serif";
+          const MONO = "'BrandMono', 'DejaVu Sans Mono', monospace";
+          const GOLD = "#F5B942", COPPER = "#D97706", CYAN = "#38BDF8", WHITE = "#FAF7F2", SLATE = "#C4B5A0";
+
+          const renderer = new THREE.WebGLRenderer({
+            canvas: document.getElementById("gl"),
+            antialias: true,
+            preserveDrawingBuffer: true
+          });
+          renderer.setSize(W, H, false);
+          renderer.setPixelRatio(1);
+          renderer.setClearColor(0x090705, 1);
+
+          const scene = new THREE.Scene();
+          scene.fog = new THREE.FogExp2(0x090705, 0.026);
+          const camera = new THREE.PerspectiveCamera(32, W / H, 0.1, 120);
+
+          // ColdFusion signature warm copper/amber + cool silicon rim lighting
+          scene.add(new THREE.AmbientLight(0x4A3420, 0.9));
+          const keyLight = new THREE.DirectionalLight(0xF5B942, 1.55);
+          keyLight.position.set(10, 16, 10);
+          scene.add(keyLight);
+
+          const coolRim = new THREE.DirectionalLight(0x38BDF8, 1.15);
+          coolRim.position.set(-12, 8, -10);
+          scene.add(coolRim);
+
+          const coreLight = new THREE.PointLight(0xF59E0B, 2.2, 20);
+          coreLight.position.set(0, 4.5, 2);
+          scene.add(coreLight);
+
+          function addBox(parent, w, h, d, col, x, y, z, edgeCol=0xF5B942, edgeOp=0.35, metal=0.65, rough=0.35) {
+            const g = new THREE.BoxGeometry(w, h, d);
+            const m = new THREE.Mesh(g, new THREE.MeshStandardMaterial({ color: col, metalness: metal, roughness: rough }));
+            m.position.set(x, y, z);
+            if (edgeOp > 0) {
+              m.add(new THREE.LineSegments(
+                new THREE.EdgesGeometry(g),
+                new THREE.LineBasicMaterial({ color: edgeCol, transparent: true, opacity: edgeOp })
+              ));
+            }
+            parent.add(m);
+            return m;
+          }
+
+          // --- GROUP 1: 3D SILICON WAFER ---
+          const waferGroup = new THREE.Group();
+          scene.add(waferGroup);
+          const waferDisc = new THREE.Mesh(
+            new THREE.CylinderGeometry(4.4, 4.4, 0.18, 48),
+            new THREE.MeshStandardMaterial({ color: 0x1A1E28, metalness: 0.92, roughness: 0.18 })
+          );
+          waferGroup.add(waferDisc);
+          const waferRim = new THREE.Mesh(
+            new THREE.TorusGeometry(4.42, 0.05, 10, 64),
+            new THREE.MeshBasicMaterial({ color: 0xF5B942 })
+          );
+          waferRim.rotation.x = Math.PI / 2;
+          waferGroup.add(waferRim);
+          for (let gx = -3.2; gx <= 3.2; gx += 0.8) {
+            for (let gz = -3.2; gz <= 3.2; gz += 0.8) {
+              if (gx*gx + gz*gz < 14.5) {
+                addBox(waferGroup, 0.66, 0.06, 0.66, 0x243447, gx, 0.12, gz, 0x38BDF8, 0.48, 0.85, 0.2);
+              }
+            }
+          }
+          const laserBeam = new THREE.Mesh(
+            new THREE.CylinderGeometry(0.03, 0.14, 7.5, 12),
+            new THREE.MeshBasicMaterial({ color: 0xF5B942, transparent: true, opacity: 0.65 })
+          );
+          laserBeam.position.set(0, 3.8, 0);
+          waferGroup.add(laserBeam);
+
+          // --- GROUP 2: 1983 TOKYO MONOLITH TOWERS ---
+          const tokyoGroup = new THREE.Group();
+          tokyoGroup.visible = false;
+          scene.add(tokyoGroup);
+          const tGrid = new THREE.GridHelper(22, 22, 0xD97706, 0x261B12);
+          tokyoGroup.add(tGrid);
+          const tokyoTowers = [];
+          for (let i = 0; i < 24; i++) {
+            const tx = ((i % 6) - 2.5) * 2.6;
+            const tz = (Math.floor(i / 6) - 1.5) * 2.6;
+            const th = 2.0 + ((i * 3.7) % 6.5);
+            const isHero = (i === 9 || i === 10);
+            const tw = addBox(tokyoGroup, 1.6, th, 1.6, isHero ? 0x2B1D0E : 0x151210, tx, th/2, tz, isHero ? 0xF5B942 : 0x92400E, isHero ? 0.9 : 0.35);
+            tokyoTowers.push({mesh: tw, h: th});
+          }
+
+          // --- GROUP 3: 3D MICROCHIP DIE + EXPLODING 5-LAYER LITHOGRAPHY ---
+          const chipGroup = new THREE.Group();
+          chipGroup.visible = false;
+          scene.add(chipGroup);
+          const chipLayers = [];
+          // Base substrate + 4 circuit layers
+          const layerColors = [0x1C1917, 0x1E293B, 0x292018, 0x1B2838, 0x241B12];
+          for (let l = 0; l < 5; l++) {
+            const lg = new THREE.Group();
+            const sz = 4.6 - l * 0.25;
+            addBox(lg, sz, 0.22, sz, layerColors[l], 0, 0, 0, l % 2 === 0 ? 0xF5B942 : 0x38BDF8, 0.72, 0.8, 0.22);
+            if (l === 0) {
+              // 36 gleaming gold pins around the base package
+              for (let k = -4; k <= 4; k++) {
+                addBox(lg, 0.14, 0.10, 0.65, 0xF5B942, k * 0.45, -0.05, 2.55, 0xFFFFFF, 0.2, 0.95, 0.15);
+                addBox(lg, 0.14, 0.10, 0.65, 0xF5B942, k * 0.45, -0.05, -2.55, 0xFFFFFF, 0.2, 0.95, 0.15);
+                addBox(lg, 0.65, 0.10, 0.14, 0xF5B942, 2.55, -0.05, k * 0.45, 0xFFFFFF, 0.2, 0.95, 0.15);
+                addBox(lg, 0.65, 0.10, 0.14, 0xF5B942, -2.55, -0.05, k * 0.45, 0xFFFFFF, 0.2, 0.95, 0.15);
+              }
+            }
+            if (l === 4) {
+              // Central glowing silicon die
+              addBox(lg, 1.8, 0.14, 1.8, 0x0EA5E9, 0, 0.16, 0, 0x7DD3FC, 0.95, 0.9, 0.1);
+            }
+            chipGroup.add(lg);
+            chipLayers.push(lg);
+          }
+
+          // --- GROUP 4: 3D SEMICONDUCTOR FAB & AI EMPIRE SERVER CORRIDOR ---
+          const empireGroup = new THREE.Group();
+          empireGroup.visible = false;
+          scene.add(empireGroup);
+          const eGrid = new THREE.GridHelper(32, 32, 0xF5B942, 0x241B12);
+          empireGroup.add(eGrid);
+          const racks = [];
+          for (let row = 0; row < 10; row++) {
+            const rz = 6 - row * 2.6;
+            for (const side of [-1, 1]) {
+              const rx = side * 3.1;
+              const rh = 4.2 + (row % 3) * 0.7;
+              const rk = addBox(empireGroup, 1.4, rh, 1.8, 0x161311, rx, rh/2, rz, 0xF5B942, 0.55, 0.7, 0.3);
+              // Glowing cyan/gold server LED strip
+              addBox(empireGroup, 0.08, rh * 0.75, 0.12, side > 0 ? 0x38BDF8 : 0xF5B942, rx - side * 0.72, rh/2, rz, 0xFFFFFF, 0.0, 0.2, 0.1);
+              racks.push(rk);
+            }
+          }
+
+          // Floating warm gold dust motes
+          const pGeo = new THREE.BufferGeometry();
+          const pArr = new Float32Array(130 * 3);
+          for (let i = 0; i < 130; i++) {
+            pArr[i*3] = ((i * 7.3) % 16) - 8;
+            pArr[i*3+1] = ((i * 3.1) % 9);
+            pArr[i*3+2] = ((i * 5.7) % 16) - 8;
+          }
+          pGeo.setAttribute("position", new THREE.BufferAttribute(pArr, 3));
+          const dust = new THREE.Points(pGeo, new THREE.PointsMaterial({ color: 0xF5B942, size: 0.09, transparent: true, opacity: 0.5 }));
+          scene.add(dust);
+
+          // --- 2D COLDFUSION EDITORIAL DOCUMENTARY HUD ---
+          const hud = document.getElementById("hud");
+          const ctx = hud.getContext("2d");
+          const clamp01 = v => Math.max(0, Math.min(1, v));
+          const easeOut = v => 1 - Math.pow(1 - clamp01(v), 3);
+          const easeOutBack = v => { const x=clamp01(v), c1=1.70158, c3=c1+1; return 1 + c3*Math.pow(x-1,3) + c1*Math.pow(x-1,2); };
+          function rr(x, y, w, h, r) { ctx.beginPath(); ctx.roundRect(x, y, w, h, r); }
+
+          function drawHUD(t, beat, p, frame) {
+            ctx.clearRect(0, 0, W, H);
+
+            // Warm dark documentary vignette
+            const vg = ctx.createRadialGradient(W/2, H*0.46, 260, W/2, H*0.48, H*0.72);
+            vg.addColorStop(0, "rgba(0,0,0,0)");
+            vg.addColorStop(1, "rgba(8,5,3,0.78)");
+            ctx.fillStyle = vg;
+            ctx.fillRect(0, 0, W, H);
+
+            // Top progress bar (copper -> gold)
+            ctx.fillStyle = "rgba(255,255,255,0.12)";
+            ctx.fillRect(54, 58, W - 108, 6);
+            ctx.fillStyle = GOLD;
+            ctx.fillRect(54, 58, (W - 108) * clamp01(t / TOTAL_DUR), 6);
+
+            // Top-left ColdFusion documentary chapter label + top-right year/archive tag
+            ctx.textAlign = "left";
+            ctx.fillStyle = GOLD;
+            ctx.font = `700 24px ${MONO}`;
+            ctx.fillText(beat.tag, 54, 118);
+
+            ctx.textAlign = "right";
+            ctx.fillStyle = SLATE;
+            ctx.fillText("SILICON ARCHIVES // SEOUL", W - 54, 118);
+
+            // Bold headline stat lockup
+            const bp = easeOutBack(clamp01(p * 3.8));
+            ctx.save();
+            ctx.translate(W/2, 300);
+            ctx.scale(bp, bp);
+            ctx.textAlign = "center";
+            ctx.font = `900 98px ${SANS}`;
+            ctx.fillStyle = WHITE;
+            ctx.shadowColor = "rgba(217,119,6,0.45)"; ctx.shadowBlur = 28;
+            let displayBadge = beat.badge;
+            if (beat.shot === "layers") {
+              const stepNum = Math.min(309, Math.max(1, Math.round(easeOut(p * 1.25) * 309)));
+              displayBadge = `${stepNum} STEPS`;
+            }
+            ctx.fillText(displayBadge, 0, 0);
+            ctx.shadowBlur = 0;
+
+            ctx.fillStyle = GOLD;
+            ctx.font = `800 32px ${MONO}`;
+            ctx.fillText(beat.sub, 0, 56);
+            ctx.restore();
+
+            // Karaoke gold-pop captions
+            if (t >= beat.start && t <= beat.end) {
+              const words = beat.text.split(/\s+/).filter(Boolean);
+              const weights = words.map(w => Math.max(w.length, 2));
+              const totalW = weights.reduce((a, b) => a + b, 0);
+              const el = (t - beat.start) / Math.max(0.01, beat.end - beat.start);
+              let acc = 0, activeIdx = words.length - 1;
+              for (let i = 0; i < words.length; i++) {
+                acc += weights[i] / totalW;
+                if (el <= acc) { activeIdx = i; break; }
+              }
+              const cs = Math.floor(activeIdx / 3) * 3;
+              const cw = words.slice(cs, cs + 3);
+              const la = activeIdx - cs;
+
+              ctx.save();
+              ctx.font = `800 56px ${SANS}`;
+              const spW = 20;
+              const ws = cw.map(w => ctx.measureText(w.toUpperCase()).width);
+              const lineW = ws.reduce((a, b) => a + b, 0) + spW * (cw.length - 1);
+              const boxW = Math.min(W - 88, lineW + 76);
+              const boxH = 110;
+              const bx = W/2 - boxW/2, by = 1520;
+
+              rr(bx, by, boxW, boxH, 24);
+              ctx.fillStyle = "rgba(10,7,5,0.88)"; ctx.fill();
+              ctx.strokeStyle = "rgba(245,185,66,0.45)"; ctx.lineWidth = 2.5; ctx.stroke();
+
+              let wx = W/2 - lineW/2;
+              ctx.textBaseline = "middle";
+              for (let i = 0; i < cw.length; i++) {
+                const isAct = (i === la);
+                ctx.save();
+                ctx.translate(wx + ws[i]/2, by + boxH/2 + 2);
+                if (isAct) ctx.scale(1.10, 1.10);
+                ctx.textAlign = "center";
+                ctx.fillStyle = isAct ? GOLD : WHITE;
+                ctx.shadowColor = isAct ? "rgba(245,185,66,0.65)" : "transparent";
+                ctx.shadowBlur = isAct ? 18 : 0;
+                ctx.fillText(cw[i].toUpperCase(), 0, 0);
+                ctx.restore();
+                wx += ws[i] + spW;
+              }
+              ctx.restore();
+            }
+          }
+
+          window.renderFrame = function(t, frame) {
+            let idx = 0;
+            for (let i = 0; i < BEATS.length; i++) {
+              const nxt = (i + 1 < BEATS.length) ? BEATS[i + 1].start : TOTAL_DUR;
+              if (t >= (i === 0 ? 0 : BEATS[i].start) && t < nxt) { idx = i; break; }
+              if (t >= BEATS[BEATS.length - 1].start) idx = BEATS.length - 1;
+            }
+            const b = BEATS[idx];
+            const segS = idx === 0 ? 0 : b.start;
+            const segE = (idx + 1 < BEATS.length) ? BEATS[idx + 1].start : TOTAL_DUR;
+            const p = clamp01((t - segS) / Math.max(0.1, segE - segS));
+
+            dust.rotation.y = t * 0.05;
+            waferGroup.visible = (b.shot === "wafer");
+            tokyoGroup.visible = (b.shot === "tokyo");
+            chipGroup.visible  = (b.shot === "chip" || b.shot === "layers" || b.shot === "finale");
+            empireGroup.visible = (b.shot === "fab" || b.shot === "empire");
+
+            if (b.shot === "wafer") {
+              waferGroup.rotation.y = t * 0.45;
+              waferGroup.rotation.x = 0.25;
+              laserBeam.position.x = Math.sin(t * 2.2) * 2.4;
+              laserBeam.position.z = Math.cos(t * 1.6) * 1.8;
+              camera.position.set(0, 7.2 - p * 1.4, 11.5 - p * 1.8);
+              camera.lookAt(0, 0.3, 0);
+            } else if (b.shot === "tokyo") {
+              const rise = easeOut(p * 1.4);
+              tokyoTowers.forEach(tw => {
+                tw.mesh.scale.y = Math.max(0.05, rise);
+                tw.mesh.position.y = (tw.h * Math.max(0.05, rise)) / 2;
+              });
+              const ang = 0.55 + p * 0.42;
+              camera.position.set(Math.cos(ang) * 16, 10.5 - p * 1.5, Math.sin(ang) * 16);
+              camera.lookAt(0, 2.5, 0);
+            } else if (b.shot === "chip") {
+              chipLayers.forEach((lg, l) => { lg.position.y = l * 0.22; });
+              chipGroup.rotation.y = t * 0.55;
+              camera.position.set(0, 6.2, 10.2 - p * 1.8);
+              camera.lookAt(0, 0.5, 0);
+            } else if (b.shot === "layers") {
+              // Explode all 5 silicon layers vertically!
+              const spread = easeOut(p * 1.35) * 1.15;
+              chipLayers.forEach((lg, l) => {
+                lg.position.y = (l - 2) * (0.24 + spread);
+                lg.rotation.y = Math.sin(t * 0.8 + l * 0.5) * 0.15;
+              });
+              chipGroup.rotation.y = t * 0.6;
+              camera.position.set(6.5 - p * 1.5, 5.2, 11.5);
+              camera.lookAt(0, 0.2, 0);
+            } else if (b.shot === "fab") {
+              const build = easeOut(p * 1.4);
+              racks.forEach((rk, i) => { rk.scale.y = Math.max(0.05, clamp01(build * 1.5 - (i % 6) * 0.08)); });
+              camera.position.set(9.5 - p * 2.5, 8.8, 12.0 - p * 3.0);
+              camera.lookAt(0, 1.8, -2);
+            } else if (b.shot === "empire") {
+              racks.forEach(rk => { rk.scale.y = 1.0; });
+              // Fly forward straight down the glowing AI server corridor!
+              camera.position.set(Math.sin(t * 0.6) * 0.4, 2.6, 8.5 - p * 12.0);
+              camera.lookAt(0, 2.4, -18.0);
+            } else if (b.shot === "finale") {
+              chipLayers.forEach((lg, l) => { lg.position.y = l * 0.26; });
+              chipGroup.rotation.y = t * 0.5;
+              camera.position.set(0, 5.8 + p * 1.8, 9.0 + p * 3.2);
+              camera.lookAt(0, 0.5, 0);
+            }
+
+            renderer.render(scene, camera);
+            drawHUD(t, b, p, frame);
+          };
+          </script></body></html>
+          '''
+
+          html_out = HTML.replace("__BEATS_JSON__", json.dumps(beats)).replace("__TOTAL_DUR__", f"{total_dur:.3f}")
+          with open("samsung.html", "w", encoding="utf-8") as f:
+              f.write(html_out)
+
+          # 4. Render 30 FPS Three.js WebGL frames via SwiftShader directly into FFmpeg
+          fps = 30
+          total_frames = int(math.ceil(total_dur * fps))
+          print(f"Rendering {total_frames} ColdFusion 3D frames...")
+
+          ffmpeg_cmd = [
+              "ffmpeg", "-y",
+              "-f", "image2pipe", "-vcodec", "mjpeg", "-r", str(fps), "-i", "-",
+              "-i", "mix_samsung.wav",
+              "-c:v", "libx264", "-preset", "fast", "-crf", "21",
+              "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
+              "-movflags", "+faststart", "-shortest", "samsung-chip-story.mp4"
+          ]
+          proc = subprocess.Popen(ffmpeg_cmd, stdin=subprocess.PIPE)
+
+          with sync_playwright() as p:
+              browser = p.chromium.launch(args=[
+                  "--use-gl=angle",
+                  "--use-angle=swiftshader",
+                  "--enable-webgl",
+                  "--ignore-gpu-blocklist"
+              ])
+              page = browser.new_page(viewport={"width": 1080, "height": 1920})
+              page.goto("file://" + os.path.abspath("samsung.html"))
+              page.evaluate("() => document.fonts.ready")
+              for frame in range(total_frames):
+                  t = frame / float(fps)
+                  page.evaluate(f"window.renderFrame({t:.4f}, {frame})")
+                  jpg = page.screenshot(type="jpeg", quality=92)
+                  proc.stdin.write(jpg)
+              browser.close()
+
+          proc.stdin.close()
+          ret = proc.wait()
+          if ret != 0:
+              raise RuntimeError(f"FFmpeg failed with exit code {ret}")
+          print("DONE: samsung-chip-story.mp4")
+          EOF
+
+      - name: Save Samsung Chip Documentary to download
+        uses: actions/upload-artifact@v4
+        with:
+          name: samsung-chip-story
+          path: samsung-chip-story.mp4
