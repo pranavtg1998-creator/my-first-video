@@ -1,0 +1,588 @@
+name: 16:9 Investigative Evidence Board — Indian Independence
+
+on:
+  workflow_dispatch:
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Get repo files (music.mp3)
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install FFmpeg, espeak-ng, and fonts
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg espeak-ng fonts-liberation fonts-dejavu-core
+
+      - name: Install Kokoro and Playwright
+        run: |
+          pip install kokoro-onnx soundfile numpy playwright
+          playwright install chromium
+          playwright install-deps chromium
+
+      - name: Download Kokoro model and editorial fonts
+        run: |
+          curl -fL -o kokoro-v1.0.onnx https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.1/kokoro-v1.0.fp16.onnx
+          curl -fL -o voices-v1.0.bin https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.1/voices-v1.0.bin
+          curl -fL -o PlayfairDisplay.ttf "https://raw.githubusercontent.com/google/fonts/main/ofl/playfairdisplay/PlayfairDisplay%5Bwght%5D.ttf" || true
+          curl -fL -o Inter.ttf "https://raw.githubusercontent.com/google/fonts/main/ofl/inter/Inter%5Bopsz%2Cwght%5D.ttf" || true
+          curl -fL -o JetBrainsMono.ttf "https://raw.githubusercontent.com/google/fonts/main/ofl/jetbrainsmono/JetBrainsMono%5Bwght%5D.ttf" || true
+
+      - name: Render 16:9 Investigative Evidence Board Video
+        run: |
+          python3 - << 'EOF'
+          import json, math, os, subprocess
+          import numpy as np
+          import soundfile as sf
+          from kokoro_onnx import Kokoro
+          from playwright.sync_api import sync_playwright
+
+          CARDS = [
+              {
+                  "id": 0, "num": "01 / 06", "title": "The First Spark",
+                  "sub": "A trading company built an empire—1857 lit the fuse.",
+                  "stat_label": "COLONIAL RULE", "stat_val": "190 YEARS", "stamp": "FILE 1857",
+                  "caption": "THE 1857 UPRISING", "doc_ref": "E.I.C. LEDGER · N° 01",
+                  "x": 620, "y": 540, "rot": -0.06,
+                  "text": "For nearly two centuries, the British Empire ruled India, starting not with an army, but a single trading company. In 1857, the first mass uprising lit a spark the empire could never put out."
+              },
+              {
+                  "id": 1, "num": "02 / 06", "title": "Jallianwala Bagh",
+                  "sub": "One afternoon in Amritsar shattered imperial legitimacy.",
+                  "stat_label": "TURNING POINT", "stat_val": "APRIL 13, 1919", "stamp": "AMRITSAR",
+                  "caption": "THE 1919 MASSACRE", "doc_ref": "DISPATCH · N° 02",
+                  "x": 1460, "y": 460, "rot": 0.045,
+                  "text": "In 1919, the massacre at Jallianwala Bagh shattered the illusion of British justice forever. Millions of ordinary Indians realized the empire would never leave willingly."
+              },
+              {
+                  "id": 2, "num": "03 / 06", "title": "The Salt March",
+                  "sub": "A handful of sea salt broke a colonial tax monopoly.",
+                  "stat_label": "MARCH TO DANDI", "stat_val": "388 KM", "stamp": "DANDI 1930",
+                  "caption": "SABARMATI TO DANDI", "doc_ref": "ROUTE LOG · N° 03",
+                  "x": 2320, "y": 560, "rot": -0.035,
+                  "text": "In 1930, Mahatma Gandhi walked 388 kilometers to the sea and picked up a handful of salt, breaking the British tax monopoly and turning civil disobedience into a nationwide storm."
+              },
+              {
+                  "id": 3, "num": "04 / 06", "title": "Quit India",
+                  "sub": "Mass defiance and the Indian National Army squeezed London.",
+                  "stat_label": "PATRIOTS JAILED", "stat_val": "100,000+", "stamp": "AUG 1942",
+                  "caption": "DO OR DIE MOVEMENT", "doc_ref": "INTEL BRIEF · N° 04",
+                  "x": 2380, "y": 1340, "rot": 0.05,
+                  "text": "By 1942, the Quit India Movement erupted across every province. Over one hundred thousand people were jailed, while Subhas Chandra Bose and the Indian National Army kept the pressure relentless."
+              },
+              {
+                  "id": 4, "num": "05 / 06", "title": "The Final Fracture",
+                  "sub": "78 naval ships revolted—London lost control of the force.",
+                  "stat_label": "SAILORS IN REVOLT", "stat_val": "20,000", "stamp": "FEB 1946",
+                  "caption": "ROYAL INDIAN NAVY MUTINY", "doc_ref": "CABLE · N° 05",
+                  "x": 1480, "y": 1420, "rot": -0.04,
+                  "text": "In 1946, twenty thousand sailors of the Royal Indian Navy revolted across 78 ships. London realized the military backbone holding the empire together had finally broken."
+              },
+              {
+                  "id": 5, "num": "06 / 06", "title": "Midnight Freedom",
+                  "sub": "The Tricolour rose over Red Fort—a free republic was born.",
+                  "stat_label": "INDEPENDENCE DAY", "stat_val": "AUG 15, 1947", "stamp": "FREE INDIA",
+                  "caption": "TRYST WITH DESTINY", "doc_ref": "ARCHIVE · N° 06",
+                  "x": 640, "y": 1340, "rot": 0.03,
+                  "text": "At the stroke of midnight on August 15, 1947, the Union Jack came down and the Tricolour rose over Red Fort, ending 190 years of rule and birthing the world's largest democracy."
+              }
+          ]
+
+          # 1. Generate Kokoro AI documentary voiceover
+          kokoro = Kokoro("kokoro-v1.0.onnx", "voices-v1.0.bin")
+          sr = 24000
+          lead_in = 0.35
+          gap = 0.32
+
+          voice_parts = [np.zeros(int(lead_in * sr), dtype=np.float32)]
+          cursor = lead_in
+          for c in CARDS:
+              samples, sr = kokoro.create(c["text"], voice="am_michael", speed=1.05, lang="en-us")
+              dur = len(samples) / float(sr)
+              c["start"] = round(cursor, 3)
+              c["end"] = round(cursor + dur, 3)
+              voice_parts.append(samples.astype(np.float32))
+              voice_parts.append(np.zeros(int(gap * sr), dtype=np.float32))
+              cursor += dur + gap
+
+          voice_parts.append(np.zeros(int(1.6 * sr), dtype=np.float32))
+          voice = np.concatenate(voice_parts)
+          total_dur = len(voice) / float(sr)
+          voice = (voice / (np.max(np.abs(voice)) + 1e-6)) * 0.90
+          n = len(voice)
+          print(f"Documentary voiceover ready: {total_dur:.2f}s")
+
+          # 2. Mix auto-ducked music.mp3 + corkboard pin-click & documentary bass hits
+          if os.path.exists("music.mp3"):
+              subprocess.run([
+                  "ffmpeg", "-y", "-stream_loop", "-1", "-i", "music.mp3",
+                  "-t", f"{total_dur:.3f}", "-ar", str(sr), "-ac", "1", "music_24k.wav"
+              ], check=True)
+              music, _ = sf.read("music_24k.wav", dtype="float32")
+              music = np.pad(music, (0, max(0, n - len(music))))[:n]
+              music = music / (np.max(np.abs(music)) + 1e-6)
+          else:
+              t_arr = np.linspace(0, total_dur, n, endpoint=False, dtype=np.float32)
+              music = (0.5 * np.sin(2 * np.pi * 65.4 * t_arr) + 0.3 * np.sin(2 * np.pi * 98.0 * t_arr)).astype(np.float32)
+
+          win = int(0.28 * sr)
+          v_env = np.convolve(np.abs(voice), np.ones(win, dtype=np.float32) / win, mode="same")
+          speaking = np.clip(v_env / 0.08, 0.0, 1.0)
+          duck = 0.25 - 0.14 * speaking
+          fade_n = int(1.3 * sr)
+          m_env = np.ones(n, dtype=np.float32)
+          m_env[:fade_n] = np.linspace(0.2, 1.0, fade_n)
+          m_env[-fade_n:] = np.linspace(1.0, 0.0, fade_n)
+          bed = music * duck * m_env
+
+          rng = np.random.default_rng(1947)
+          sfx = np.zeros(n, dtype=np.float32)
+
+          def add_boom(at_s, g=0.40):
+              i0 = int(max(0, at_s) * sr); plen = int(0.65 * sr)
+              if i0 + plen >= n: return
+              pt = np.linspace(0, 0.65, plen, dtype=np.float32)
+              ph = 2 * np.pi * np.cumsum(135.0 * np.exp(-pt * 7.2) + 36.0) / sr
+              sfx[i0:i0+plen] += np.sin(ph) * np.exp(-pt * 5.2) * g
+
+          def add_pin_snap(at_s, g=0.22):
+              i0 = int(max(0, at_s) * sr); plen = int(0.05 * sr)
+              if i0 + plen >= n: return
+              pt = np.linspace(0, 0.05, plen, dtype=np.float32)
+              click = rng.normal(0, 1, plen).astype(np.float32) * np.exp(-pt * 140.0)
+              ping = np.sin(2 * np.pi * 1450.0 * pt) * np.exp(-pt * 95.0)
+              sfx[i0:i0+plen] += (0.6 * click + 0.4 * ping) * g
+
+          def add_whoosh(at_s, g=0.14):
+              i0 = int(max(0, at_s - 0.14) * sr); plen = int(0.28 * sr)
+              if i0 + plen >= n: return
+              pt = np.linspace(0, 1, plen, dtype=np.float32)
+              sm = np.convolve(rng.normal(0, 1, plen).astype(np.float32), np.ones(18, dtype=np.float32)/18.0, mode="same")
+              sfx[i0:i0+plen] += sm * (np.sin(np.pi * pt) ** 1.6) * g
+
+          add_boom(0.08, 0.45)
+          for idx, c in enumerate(CARDS):
+              if idx > 0:
+                  add_whoosh(c["start"], 0.15)
+              add_pin_snap(c["start"] + 0.18, 0.22)
+              if idx in (2, 4, 5):
+                  add_boom(c["start"], 0.34)
+
+          mix = np.tanh((voice + bed + sfx) * 1.05) * 0.93
+          sf.write("mix_india.wav", mix, sr)
+
+          # 3. Build 1920x1080 (16:9) MagnatesMedia Investigative Evidence Board Canvas
+          HTML = r'''<!DOCTYPE html>
+          <html><head><meta charset="utf-8"><style>
+          @font-face { font-family: 'MagSerif'; src: url('PlayfairDisplay.ttf') format('truetype'); font-weight: 100 900; }
+          @font-face { font-family: 'MagSans';  src: url('Inter.ttf') format('truetype'); font-weight: 100 900; }
+          @font-face { font-family: 'MagMono';  src: url('JetBrainsMono.ttf') format('truetype'); font-weight: 100 900; }
+          *{margin:0;padding:0;box-sizing:border-box}
+          body{width:1920px;height:1080px;overflow:hidden;background:#120B08}
+          canvas{display:block;width:1920px;height:1080px}
+          </style></head><body>
+          <canvas id="c" width="1920" height="1080"></canvas>
+          <script>
+          const CARDS = __CARDS_JSON__;
+          const TOTAL_DUR = __TOTAL_DUR__;
+          const canvas = document.getElementById("c");
+          const ctx = canvas.getContext("2d");
+          const W = 1920, H = 1080;
+
+          const SERIF = "'MagSerif', 'Liberation Serif', Georgia, serif";
+          const SANS  = "'MagSans', 'Liberation Sans', sans-serif";
+          const MONO  = "'MagMono', 'DejaVu Sans Mono', monospace";
+
+          const CRIMSON = "#DC2626";
+          const BRASS   = "#D4A853";
+          const PAPER   = "#EAE3D2";
+          const DOSSIER = "#CFC1A8";
+          const INK     = "#1B1612";
+          const WHITE   = "#F8FAFC";
+
+          const clamp01 = v => Math.max(0, Math.min(1, v));
+          const easeOut = v => 1 - Math.pow(1 - clamp01(v), 3);
+          const easeInOut = v => { const x = clamp01(v); return x < 0.5 ? 4*x*x*x : 1 - Math.pow(-2*x + 2, 3)/2; };
+
+          // Pre-render rich procedural corkboard texture onto an offscreen canvas (3100x2000)
+          const BW = 3100, BH = 2000;
+          const cork = document.createElement("canvas");
+          cork.width = BW; cork.height = BH;
+          const cctx = cork.getContext("2d");
+          cctx.fillStyle = "#3A2417";
+          cctx.fillRect(0, 0, BW, BH);
+
+          // Procedural cork speckles & warm organic texture
+          let seed = 1947;
+          const rand = () => { seed = (seed * 1664525 + 1013904223) % 4294967296; return seed / 4294967296; };
+          for (let i = 0; i < 42000; i++) {
+            const x = rand() * BW, y = rand() * BH;
+            const r = 1.2 + rand() * 3.8;
+            const tone = rand();
+            cctx.fillStyle = tone < 0.35 ? "rgba(22,12,7,0.42)" : (tone < 0.72 ? "rgba(88,54,32,0.34)" : "rgba(130,84,48,0.22)");
+            cctx.fillRect(x, y, r, r * (0.6 + rand() * 0.8));
+          }
+          // Subtle corkboard wooden frame border
+          cctx.strokeStyle = "#1B110B";
+          cctx.lineWidth = 44;
+          cctx.strokeRect(22, 22, BW - 44, BH - 44);
+
+          // Draw custom archival illustration inside each Polaroid photo window
+          function drawPolaroidArt(idx, x, y, w, h, p) {
+            ctx.save();
+            ctx.beginPath(); ctx.rect(x, y, w, h); ctx.clip();
+
+            // Moody vintage dark sepia photo backdrop
+            const bg = ctx.createLinearGradient(x, y, x, y + h);
+            bg.addColorStop(0, "#1E242E");
+            bg.addColorStop(0.6, "#161920");
+            bg.addColorStop(1, "#0D0F13");
+            ctx.fillStyle = bg;
+            ctx.fillRect(x, y, w, h);
+
+            const cx = x + w/2, cy = y + h/2;
+
+            if (idx === 0) {
+              // 1857: Archival ledger lines + glowing spark & crossed lines
+              ctx.strokeStyle = "rgba(212,168,83,0.22)"; ctx.lineWidth = 2;
+              for (let ly = y + 36; ly < y + h - 20; ly += 28) {
+                ctx.beginPath(); ctx.moveTo(x + 28, ly); ctx.lineTo(x + w - 28, ly); ctx.stroke();
+              }
+              const sp = easeOut(p * 1.6);
+              const rg = ctx.createRadialGradient(cx, cy, 8, cx, cy, 130 * sp + 10);
+              rg.addColorStop(0, "rgba(245,158,11,0.95)");
+              rg.addColorStop(0.4, "rgba(220,38,38,0.45)");
+              rg.addColorStop(1, "rgba(220,38,38,0)");
+              ctx.fillStyle = rg;
+              ctx.fillRect(x, y, w, h);
+              ctx.fillStyle = "#FDE68A"; ctx.font = `700 84px ${SERIF}`; ctx.textAlign = "center";
+              ctx.fillText("1857", cx, cy + 28);
+            } else if (idx === 1) {
+              // 1919: Archival stone archway + red dispatch stamp
+              ctx.fillStyle = "#2A2420";
+              ctx.fillRect(x, y + h * 0.68, w, h * 0.32);
+              ctx.strokeStyle = "#8C7A65"; ctx.lineWidth = 10;
+              ctx.beginPath();
+              ctx.arc(cx, cy + 30, 115, Math.PI, 0);
+              ctx.lineTo(cx + 115, y + h * 0.68);
+              ctx.moveTo(cx - 115, cy + 30);
+              ctx.lineTo(cx - 115, y + h * 0.68);
+              ctx.stroke();
+              ctx.fillStyle = "rgba(220,38,38,0.22)";
+              ctx.fillRect(x, y, w, h);
+              ctx.fillStyle = WHITE; ctx.font = `700 66px ${SERIF}`; ctx.textAlign = "center";
+              ctx.fillText("1919", cx, cy + 16);
+              ctx.fillStyle = "#FCA5A5"; ctx.font = `700 20px ${MONO}`;
+              ctx.fillText("AMRITSAR · APRIL 13", cx, cy + 56);
+            } else if (idx === 2) {
+              // 1930: Animated crimson-gold coastal route map (Sabarmati -> Dandi 388 KM)
+              ctx.strokeStyle = "rgba(212,168,83,0.16)"; ctx.lineWidth = 1.5;
+              for (let gx = x; gx < x + w; gx += 40) { ctx.beginPath(); ctx.moveTo(gx, y); ctx.lineTo(gx, y+h); ctx.stroke(); }
+              for (let gy = y; gy < y + h; gy += 40) { ctx.beginPath(); ctx.moveTo(x, gy); ctx.lineTo(x+w, gy); ctx.stroke(); }
+              const prog = easeOut(p * 1.4);
+              ctx.strokeStyle = BRASS; ctx.lineWidth = 6; ctx.setLineDash([12, 8]);
+              ctx.beginPath();
+              ctx.moveTo(x + 75, y + 85);
+              ctx.quadraticCurveTo(cx + 20, cy - 10, x + 75 + (w - 150) * prog, y + 85 + (h - 170) * prog);
+              ctx.stroke(); ctx.setLineDash([]);
+              ctx.fillStyle = WHITE; ctx.beginPath(); ctx.arc(x + 75, y + 85, 9, 0, Math.PI*2); ctx.fill();
+              if (prog > 0.8) {
+                ctx.fillStyle = CRIMSON; ctx.beginPath(); ctx.arc(x + w - 75, y + h - 85, 11, 0, Math.PI*2); ctx.fill();
+              }
+              ctx.fillStyle = PAPER; ctx.font = `700 22px ${MONO}`; ctx.textAlign = "left";
+              ctx.fillText("SABARMATI", x + 52, y + 60);
+              ctx.textAlign = "right";
+              ctx.fillText("DANDI · 388 KM", x + w - 45, y + h - 42);
+            } else if (idx === 3) {
+              // 1942: Bold archival newspaper front page + crimson QUIT INDIA stamp
+              ctx.fillStyle = "#D6CBB8";
+              ctx.fillRect(x + 28, y + 24, w - 56, h - 48);
+              ctx.fillStyle = INK; ctx.font = `900 44px ${SERIF}`; ctx.textAlign = "center";
+              ctx.fillText("QUIT INDIA", cx, y + 108);
+              ctx.fillRect(x + 56, y + 126, w - 112, 4);
+              ctx.fillStyle = "#4A4036";
+              for (let r = 0; r < 5; r++) {
+                ctx.fillRect(x + 56, y + 152 + r * 24, (w - 112) * (r === 4 ? 0.65 : 1), 10);
+              }
+              // Diagonal crimson stamp
+              ctx.save(); ctx.translate(cx, cy + 45); ctx.rotate(-0.18);
+              ctx.strokeStyle = CRIMSON; ctx.lineWidth = 5;
+              ctx.strokeRect(-125, -30, 250, 60);
+              ctx.fillStyle = CRIMSON; ctx.font = `800 28px ${MONO}`;
+              ctx.fillText("100,000+ JAILED", 0, 10);
+              ctx.restore();
+            } else if (idx === 4) {
+              // 1946: Dark naval harbor silhouette + glowing radar arcs
+              ctx.fillStyle = "#0F172A"; ctx.fillRect(x, y, w, h);
+              ctx.strokeStyle = "rgba(56,189,248,0.28)"; ctx.lineWidth = 2;
+              for (let r = 45; r <= 180; r += 45) {
+                ctx.beginPath(); ctx.arc(cx, cy + 40, r, Math.PI, 0); ctx.stroke();
+              }
+              // Naval silhouette
+              ctx.fillStyle = "#CBD5E1";
+              ctx.beginPath();
+              ctx.moveTo(cx - 140, cy + 62); ctx.lineTo(cx + 145, cy + 62);
+              ctx.lineTo(cx + 115, cy + 92); ctx.lineTo(cx - 115, cy + 92); ctx.closePath(); ctx.fill();
+              ctx.fillRect(cx - 48, cy + 16, 86, 46);
+              ctx.fillRect(cx - 12, cy - 28, 12, 44);
+              ctx.fillStyle = BRASS; ctx.font = `800 26px ${MONO}`; ctx.textAlign = "center";
+              ctx.fillText("78 SHIPS · 20,000 SAILORS", cx, y + 66);
+            } else if (idx === 5) {
+              // 1947: Midnight Red Fort silhouette + luminous Indian Tricolour rising!
+              const sky = ctx.createLinearGradient(x, y, x, y + h);
+              sky.addColorStop(0, "#0A1024"); sky.addColorStop(1, "#1C1410");
+              ctx.fillStyle = sky; ctx.fillRect(x, y, w, h);
+              // Indian Tricolour banner
+              const fw = 250, fh = 138, fx = cx - fw/2, fy = y + 48;
+              ctx.fillStyle = "#FF9933"; ctx.fillRect(fx, fy, fw, fh/3);
+              ctx.fillStyle = "#FFFFFF"; ctx.fillRect(fx, fy + fh/3, fw, fh/3);
+              ctx.fillStyle = "#138808"; ctx.fillRect(fx, fy + 2*fh/3, fw, fh/3);
+              // Ashoka Chakra
+              ctx.strokeStyle = "#1D4ED8"; ctx.lineWidth = 3;
+              ctx.beginPath(); ctx.arc(cx, fy + fh/2, 18, 0, Math.PI*2); ctx.stroke();
+              for (let s = 0; s < 12; s++) {
+                const a = (s * Math.PI) / 6;
+                ctx.beginPath();
+                ctx.moveTo(cx - Math.cos(a)*17, fy + fh/2 - Math.sin(a)*17);
+                ctx.lineTo(cx + Math.cos(a)*17, fy + fh/2 + Math.sin(a)*17);
+                ctx.stroke();
+              }
+              // Red Fort silhouette along base
+              ctx.fillStyle = "#7C2D12";
+              ctx.fillRect(x + 40, y + h - 78, w - 80, 78);
+              ctx.beginPath(); ctx.arc(cx, y + h - 78, 36, Math.PI, 0); ctx.fill();
+              ctx.fillStyle = BRASS; ctx.font = `800 22px ${MONO}`; ctx.textAlign = "center";
+              ctx.fillText("AUGUST 15, 1947 · 00:00", cx, y + h - 22);
+            }
+            ctx.restore();
+          }
+
+          function drawCard(c, idx, isActive, p) {
+            ctx.save();
+            ctx.translate(c.x, c.y);
+            ctx.rotate(c.rot);
+
+            // Background manila dossier tucked behind Polaroid
+            ctx.save();
+            ctx.translate(36, -24); ctx.rotate(0.06);
+            ctx.shadowColor = "rgba(0,0,0,0.55)"; ctx.shadowBlur = 28; ctx.shadowOffsetY = 14;
+            ctx.fillStyle = DOSSIER;
+            ctx.fillRect(-240, -195, 480, 390);
+            ctx.shadowBlur = 0;
+            ctx.fillStyle = "rgba(27,22,18,0.55)";
+            ctx.font = `700 18px ${MONO}`; ctx.textAlign = "right";
+            ctx.fillText(c.stamp, 215, -162);
+            ctx.restore();
+
+            // Main Polaroid Frame
+            ctx.shadowColor = "rgba(0,0,0,0.72)"; ctx.shadowBlur = 38; ctx.shadowOffsetY = 18;
+            ctx.fillStyle = PAPER;
+            ctx.fillRect(-260, -210, 520, 445);
+            ctx.shadowBlur = 0;
+
+            // Photo interior
+            drawPolaroidArt(idx, -234, -184, 468, 326, isActive ? p : 1.0);
+
+            // Polaroid typewriter caption
+            ctx.fillStyle = INK;
+            ctx.font = `700 25px ${MONO}`; ctx.textAlign = "left";
+            ctx.fillText(c.caption, -230, 192);
+            ctx.fillStyle = CRIMSON;
+            ctx.font = `700 18px ${MONO}`; ctx.textAlign = "right";
+            ctx.fillText(c.doc_ref, 230, 192);
+
+            // Gleaming brass pushpin at top center of card
+            ctx.shadowColor = "rgba(0,0,0,0.75)"; ctx.shadowBlur = 12; ctx.shadowOffsetY = 8;
+            const pg = ctx.createRadialGradient(-4, -196, 2, 0, -192, 16);
+            pg.addColorStop(0, "#FEF08A"); pg.addColorStop(0.5, BRASS); pg.addColorStop(1, "#78531B");
+            ctx.fillStyle = pg;
+            ctx.beginPath(); ctx.arc(0, -192, 15, 0, Math.PI * 2); ctx.fill();
+            ctx.shadowBlur = 0;
+
+            ctx.restore();
+          }
+
+          // Pin world coordinate for crimson thread
+          function getPinPos(c) {
+            const dx = 0, dy = -192;
+            const rx = dx * Math.cos(c.rot) - dy * Math.sin(c.rot);
+            const ry = dx * Math.sin(c.rot) + dy * Math.cos(c.rot);
+            return [c.x + rx, c.y + ry];
+          }
+
+          function drawCrimsonString(p1, p2, frac) {
+            if (frac <= 0.01) return;
+            const [x1, y1] = p1, [x2, y2] = p2;
+            const mx = (x1 + x2) / 2;
+            const my = (y1 + y2) / 2 + 55; // realistic catenary sag
+
+            ctx.save();
+            ctx.strokeStyle = CRIMSON;
+            ctx.lineWidth = 6.5;
+            ctx.lineCap = "round";
+            ctx.shadowColor = "rgba(0,0,0,0.75)";
+            ctx.shadowBlur = 10; ctx.shadowOffsetY = 10;
+            ctx.beginPath();
+            const steps = 40;
+            const maxS = Math.max(1, Math.floor(steps * clamp01(frac)));
+            for (let i = 0; i <= maxS; i++) {
+              const u = i / steps;
+              const bx = (1-u)*(1-u)*x1 + 2*(1-u)*u*mx + u*u*x2;
+              const by = (1-u)*(1-u)*y1 + 2*(1-u)*u*my + u*u*y2;
+              if (i === 0) ctx.moveTo(bx, by); else ctx.lineTo(bx, by);
+            }
+            ctx.stroke();
+            ctx.restore();
+          }
+
+          function drawMagnatesHUD(c, p, t) {
+            // Dramatic dark vignette + bottom editorial gradient
+            const vg = ctx.createRadialGradient(W/2, H*0.42, 340, W/2, H*0.46, W*0.64);
+            vg.addColorStop(0, "rgba(0,0,0,0)");
+            vg.addColorStop(1, "rgba(8,5,4,0.82)");
+            ctx.fillStyle = vg; ctx.fillRect(0, 0, W, H);
+
+            const bg = ctx.createLinearGradient(0, H - 320, 0, H);
+            bg.addColorStop(0, "rgba(8,6,5,0)");
+            bg.addColorStop(0.45, "rgba(8,6,5,0.82)");
+            bg.addColorStop(1, "rgba(6,4,3,0.96)");
+            ctx.fillStyle = bg; ctx.fillRect(0, H - 320, W, 320);
+
+            // Top-left dossier brand mark + top-right chapter index (01 / 06)
+            ctx.fillStyle = CRIMSON;
+            ctx.fillRect(72, 54, 24, 4); ctx.fillRect(72, 62, 18, 4); ctx.fillRect(72, 70, 24, 4);
+            ctx.fillStyle = WHITE; ctx.font = `700 22px ${MONO}`; ctx.textAlign = "left";
+            ctx.fillText("THE FREEDOM TRAIL", 112, 72);
+            ctx.textAlign = "right"; ctx.fillStyle = "rgba(248,250,252,0.78)";
+            ctx.fillText(c.num, W - 72, 72);
+
+            // Bottom-left MagnatesMedia crimson bar + serif headline + subtitle
+            const ep = easeOut(p * 3.5);
+            ctx.save();
+            ctx.globalAlpha = ep;
+            ctx.translate(0, (1 - ep) * 24);
+            ctx.fillStyle = CRIMSON;
+            ctx.fillRect(72, H - 208, 8, 76);
+            ctx.fillStyle = WHITE;
+            ctx.font = `700 80px ${SERIF}`; ctx.textAlign = "left";
+            ctx.fillText(c.title, 102, H - 142);
+            ctx.fillStyle = "rgba(248,250,252,0.84)";
+            ctx.font = `500 28px ${SANS}`;
+            ctx.fillText(c.sub, 72, H - 86);
+
+            // Bottom-right crimson micro-rule + stat label + crisp monospace figure
+            ctx.fillStyle = CRIMSON;
+            ctx.fillRect(W - 148, H - 202, 76, 4);
+            ctx.textAlign = "right";
+            ctx.fillStyle = "rgba(248,250,252,0.68)";
+            ctx.font = `700 20px ${MONO}`;
+            ctx.fillText(c.stat_label, W - 72, H - 166);
+            ctx.fillStyle = WHITE;
+            ctx.font = `700 58px ${MONO}`;
+            ctx.fillText(c.stat_val, W - 72, H - 96);
+            ctx.restore();
+
+            // Subtle progress hairline along bottom edge
+            ctx.fillStyle = CRIMSON;
+            ctx.fillRect(0, H - 5, W * clamp01(t / TOTAL_DUR), 5);
+          }
+
+          window.renderFrame = function(t) {
+            let idx = 0;
+            for (let i = 0; i < CARDS.length; i++) {
+              const nxt = (i + 1 < CARDS.length) ? CARDS[i + 1].start : TOTAL_DUR;
+              if (t >= (i === 0 ? 0 : CARDS[i].start) && t < nxt) { idx = i; break; }
+              if (t >= CARDS[CARDS.length - 1].start) idx = CARDS.length - 1;
+            }
+            const cur = CARDS[idx];
+            const prev = CARDS[Math.max(0, idx - 1)];
+            const segS = idx === 0 ? 0 : cur.start;
+            const segE = (idx + 1 < CARDS.length) ? CARDS[idx + 1].start : TOTAL_DUR;
+            const p = clamp01((t - segS) / Math.max(0.1, segE - segS));
+
+            // Smooth cinema camera gliding from card to card (and zooming out at finale)
+            const moveP = easeInOut(clamp01(p * 3.2));
+            let camX = prev.x + (cur.x - prev.x) * moveP;
+            let camY = prev.y + (cur.y - prev.y) * moveP + 70;
+            let zoom = 1.48 - 0.14 * Math.sin(Math.PI * moveP) + 0.06 * p;
+
+            if (idx === CARDS.length - 1 && p > 0.62) {
+              const pull = easeInOut((p - 0.62) / 0.38);
+              camX = camX + (1520 - camX) * pull;
+              camY = camY + (990 - camY) * pull;
+              zoom = zoom + (0.64 - zoom) * pull;
+            }
+
+            ctx.clearRect(0, 0, W, H);
+            ctx.save();
+            ctx.translate(W/2, H/2);
+            ctx.scale(zoom, zoom);
+            ctx.translate(-camX, -camY);
+
+            // Corkboard base
+            ctx.drawImage(cork, 0, 0);
+
+            // Draw all 6 pinned Polaroids & dossiers
+            for (let i = 0; i < CARDS.length; i++) {
+              drawCard(CARDS[i], i, i === idx, p);
+            }
+
+            // Draw crimson string trail dynamically connecting pins up to current card
+            for (let i = 0; i < idx; i++) {
+              const frac = (i === idx - 1) ? easeOut(clamp01(p * 2.2)) : 1.0;
+              drawCrimsonString(getPinPos(CARDS[i]), getPinPos(CARDS[i + 1]), frac);
+            }
+
+            ctx.restore();
+            drawMagnatesHUD(cur, p, t);
+          };
+          </script></body></html>
+          '''
+
+          html_out = HTML.replace("__CARDS_JSON__", json.dumps(CARDS)).replace("__TOTAL_DUR__", f"{total_dur:.3f}")
+          with open("india_board.html", "w", encoding="utf-8") as f:
+              f.write(html_out)
+
+          # 4. Render 1920x1080 (16:9) 30 FPS frames directly into FFmpeg
+          fps = 30
+          total_frames = int(math.ceil(total_dur * fps))
+          print(f"Rendering {total_frames} 16:9 Investigative Evidence Board frames...")
+
+          ffmpeg_cmd = [
+              "ffmpeg", "-y",
+              "-f", "image2pipe", "-vcodec", "mjpeg", "-r", str(fps), "-i", "-",
+              "-i", "mix_india.wav",
+              "-c:v", "libx264", "-preset", "fast", "-crf", "20",
+              "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
+              "-movflags", "+faststart", "-shortest", "indian-independence-board.mp4"
+          ]
+          proc = subprocess.Popen(ffmpeg_cmd, stdin=subprocess.PIPE)
+
+          with sync_playwright() as p:
+              browser = p.chromium.launch()
+              page = browser.new_page(viewport={"width": 1920, "height": 1080})
+              page.goto("file://" + os.path.abspath("india_board.html"))
+              page.evaluate("() => document.fonts.ready")
+              for frame in range(total_frames):
+                  t = frame / float(fps)
+                  page.evaluate(f"window.renderFrame({t:.4f})")
+                  jpg = page.screenshot(type="jpeg", quality=92)
+                  proc.stdin.write(jpg)
+              browser.close()
+
+          proc.stdin.close()
+          ret = proc.wait()
+          if ret != 0:
+              raise RuntimeError(f"FFmpeg failed with exit code {ret}")
+          print("DONE: indian-independence-board.mp4")
+          EOF
+
+      - name: Save Indian Independence 16:9 Video to download
+        uses: actions/upload-artifact@v4
+        with:
+          name: indian-independence-board
+          path: indian-independence-board.mp4
