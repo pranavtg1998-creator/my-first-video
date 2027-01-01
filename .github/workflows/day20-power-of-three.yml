@@ -1,0 +1,594 @@
+name: Day 20 — Power of Three (AMD) 3D Institutional
+
+on:
+  workflow_dispatch:
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install FFmpeg, espeak-ng, and serif/sans fonts
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg espeak-ng fonts-liberation fonts-dejavu-core
+
+      - name: Install Kokoro and Playwright
+        run: |
+          pip install kokoro-onnx soundfile numpy playwright
+          playwright install chromium
+          playwright install-deps chromium
+
+      - name: Download Three.js, Kokoro model, and editorial fonts
+        run: |
+          curl -fL -o three.min.js https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js
+          curl -fL -o kokoro-v1.0.onnx https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.1/kokoro-v1.0.fp16.onnx
+          curl -fL -o voices-v1.0.bin https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.1/voices-v1.0.bin
+          curl -fL -o PlayfairDisplay.ttf "https://raw.githubusercontent.com/google/fonts/main/ofl/playfairdisplay/PlayfairDisplay%5Bwght%5D.ttf" || true
+          curl -fL -o Inter.ttf "https://raw.githubusercontent.com/google/fonts/main/ofl/inter/Inter%5Bopsz%2Cwght%5D.ttf" || true
+
+      - name: Render Day 20 Power of Three (AMD) 60s 3D Video
+        run: |
+          python3 - << 'EOF'
+          import json, math, os, subprocess
+          import numpy as np
+          import soundfile as sf
+          from kokoro_onnx import Kokoro
+          from playwright.sync_api import sync_playwright
+
+          # 1-minute institutional script (~138 words @ 0.98 speed ≈ 58-60s)
+          SEGMENTS = [
+              {"phase": "hook", "text": "Almost every daily candle follows the exact same three-phase institutional cycle. Retail traders see random noise. Smart money sees a repeatable blueprint called the Power of Three."},
+              {"phase": "accum", "text": "Phase one is accumulation. Right around the daily open, price moves sideways inside a tight range. To beginners, nothing is happening. In reality, institutions are quietly building positions while resting stop orders stack up on both sides."},
+              {"phase": "manip", "text": "Phase two is manipulation, known as the Judas Swing. Just as volume enters, price drops sharply beneath the daily open and sweeps the range low. Breakout sellers jump in short, early buyers get stopped out, and institutions absorb all of that sell-side liquidity."},
+              {"phase": "dist", "text": "Phase three is distribution. With liquidity captured and weak hands trapped, price reverses cleanly back above the daily open and expands upward, delivering straight into buy-side liquidity at the previous day's high."},
+              {"phase": "outro", "text": "Stop chasing the first breakout of the day. Wait for the sweep, confirm the shift, and trade the expansion. Follow for daily frameworks."}
+          ]
+
+          # 1. Generate calm, authoritative Kokoro AI voiceover
+          kokoro = Kokoro("kokoro-v1.0.onnx", "voices-v1.0.bin")
+          sr = 24000
+          lead_in = 0.45
+          gap = 0.38
+
+          voice_parts = [np.zeros(int(lead_in * sr), dtype=np.float32)]
+          timings = {}
+          cursor = lead_in
+
+          for seg in SEGMENTS:
+              samples, sr = kokoro.create(seg["text"], voice="am_michael", speed=0.98, lang="en-us")
+              dur = len(samples) / float(sr)
+              timings[seg["phase"]] = {"start": round(cursor, 3), "end": round(cursor + dur, 3)}
+              voice_parts.append(samples.astype(np.float32))
+              voice_parts.append(np.zeros(int(gap * sr), dtype=np.float32))
+              cursor += dur + gap
+
+          voice_parts.append(np.zeros(int(1.0 * sr), dtype=np.float32))
+          voice = np.concatenate(voice_parts)
+          total_dur = max(60.0, len(voice) / float(sr))
+          n = int(round(total_dur * sr))
+          if len(voice) < n:
+              voice = np.pad(voice, (0, n - len(voice)))
+          else:
+              voice = voice[:n]
+
+          voice = (voice / (np.max(np.abs(voice)) + 1e-6)) * 0.88
+          print(f"Kokoro voiceover ready: {total_dur:.2f}s | timings: {timings}")
+
+          # 2. Audio Engine: Voiceover + 7% dark low-frequency drone + crisp terminal chime SFX
+          t_arr = np.linspace(0, total_dur, n, endpoint=False, dtype=np.float32)
+          lfo = 0.72 + 0.28 * np.sin(2.0 * np.pi * 0.08 * t_arr)
+          drone = (
+              0.55 * np.sin(2.0 * np.pi * 55.0 * t_arr)
+              + 0.30 * np.sin(2.0 * np.pi * 82.41 * t_arr) * lfo
+              + 0.15 * np.sin(2.0 * np.pi * 110.0 * t_arr)
+          )
+          fade_n = int(1.6 * sr)
+          env = np.ones(n, dtype=np.float32)
+          env[:fade_n] = np.linspace(0.0, 1.0, fade_n)
+          env[-fade_n:] = np.linspace(1.0, 0.0, fade_n)
+          drone = drone * env * 0.07
+
+          sfx = np.zeros(n, dtype=np.float32)
+
+          def add_chime(at_sec, f1=880.0, f2=1320.0, gain=0.18):
+              i0 = int(max(0, at_sec) * sr)
+              plen = int(0.35 * sr)
+              if i0 + plen >= n:
+                  return
+              pt = np.linspace(0, 0.35, plen, dtype=np.float32)
+              tone = (
+                  0.65 * np.sin(2.0 * np.pi * f1 * pt) * np.exp(-pt * 13.0)
+                  + 0.35 * np.sin(2.0 * np.pi * f2 * pt) * np.exp(-pt * 21.0)
+              )
+              click = np.sin(2.0 * np.pi * 2400.0 * pt) * np.exp(-pt * 160.0) * 0.35
+              sfx[i0:i0+plen] += (tone + click) * gain
+
+          # Sync terminal chimes to exact structural triggers
+          add_chime(timings["accum"]["start"] + 1.2,  f1=740.0,  f2=1110.0, gain=0.14)  # Accumulation box locks
+          add_chime(timings["manip"]["start"] + 1.8,  f1=520.0,  f2=780.0,  gain=0.20)  # Manipulation (Judas Swing) dips below Daily Open
+          add_chime(timings["manip"]["start"] + 7.5,  f1=440.0,  f2=660.0,  gain=0.17)  # SSL sweep pulse hits low
+          add_chime(timings["dist"]["start"]  + 1.6,  f1=880.0,  f2=1320.0, gain=0.20)  # Distribution expands upward
+          add_chime(timings["dist"]["end"]    - 1.2,  f1=1046.0, f2=1568.0, gain=0.16)  # PDH (BSL) reached
+
+          mix = np.tanh((voice + drone + sfx) * 1.04) * 0.94
+          sf.write("mix_day20.wav", mix, sr)
+
+          # 3. Build 3D Three.js Institutional Chart + 2D Crisp Safe-Zone HUD (ZERO YELLOW / ZERO GOLD)
+          HTML = r'''<!DOCTYPE html>
+          <html><head><meta charset="utf-8"><style>
+          @font-face { font-family: 'InstSerif'; src: url('PlayfairDisplay.ttf') format('truetype'); font-weight: 100 900; }
+          @font-face { font-family: 'InstSans';  src: url('Inter.ttf') format('truetype'); font-weight: 100 900; }
+          *{margin:0;padding:0;box-sizing:border-box}
+          body{width:1080px;height:1920px;overflow:hidden;background:#0B0B0B;position:relative}
+          #gl,#hud{position:absolute;top:0;left:0;width:1080px;height:1920px;display:block}
+          </style></head><body>
+          <canvas id="gl" width="1080" height="1920"></canvas>
+          <canvas id="hud" width="1080" height="1920"></canvas>
+          <script src="three.min.js"></script>
+          <script>
+          const T = __TIMINGS_JSON__;
+          const TOTAL_DUR = __TOTAL_DUR__;
+          const W = 1080, H = 1920;
+
+          const SERIF = "'InstSerif', 'Liberation Serif', 'DejaVu Serif', Georgia, serif";
+          const SANS  = "'InstSans', 'Liberation Sans', 'DejaVu Sans', sans-serif";
+
+          // Strict Institutional Palette (ZERO yellow, ZERO gold)
+          const PLATINUM  = "#E5E7EB";
+          const TITANIUM  = "#9CA3AF";
+          const SAGE_TEAL = "#2A8C7A";
+          const CRIMSON   = "#D64545";
+          const SLATE_BLU = "#38BDF8";
+
+          const clamp01 = v => Math.max(0, Math.min(1, v));
+          const easeOut = v => 1 - Math.pow(1 - clamp01(v), 3);
+
+          // --- THREE.JS 3D INSTITUTIONAL CANDLESTICK STAGE ---
+          const renderer = new THREE.WebGLRenderer({
+            canvas: document.getElementById("gl"),
+            antialias: true,
+            preserveDrawingBuffer: true
+          });
+          renderer.setSize(W, H, false);
+          renderer.setPixelRatio(1);
+          renderer.setClearColor(0x0B0B0B, 1);
+
+          const scene = new THREE.Scene();
+          scene.fog = new THREE.FogExp2(0x0B0B0B, 0.022);
+          const camera = new THREE.PerspectiveCamera(28, W / H, 0.1, 140);
+
+          // Cool architectural platinum + slate-blue lighting (zero warm yellow)
+          scene.add(new THREE.AmbientLight(0x9CA3AF, 0.72));
+          const keyLight = new THREE.DirectionalLight(0xE5E7EB, 1.35);
+          keyLight.position.set(10, 18, 14);
+          scene.add(keyLight);
+
+          const rimLight = new THREE.DirectionalLight(0x38BDF8, 0.65);
+          rimLight.position.set(-12, 6, -10);
+          scene.add(rimLight);
+
+          const stage = new THREE.Group();
+          scene.add(stage);
+
+          // Subtle 4% opacity institutional blueprint grid strictly in center chart zone
+          const gridMat = new THREE.LineBasicMaterial({ color: 0xE5E7EB, transparent: true, opacity: 0.045 });
+          for (let gx = -9; gx <= 9; gx += 1.5) {
+            const g = new THREE.BufferGeometry().setFromPoints([
+              new THREE.Vector3(gx, -4.5, -1.2), new THREE.Vector3(gx, 5.5, -1.2)
+            ]);
+            stage.add(new THREE.Line(g, gridMat));
+          }
+          for (let gy = -4.5; gy <= 5.5; gy += 1.25) {
+            const g = new THREE.BufferGeometry().setFromPoints([
+              new THREE.Vector3(-9, gy, -1.2), new THREE.Vector3(9, gy, -1.2)
+            ]);
+            stage.add(new THREE.Line(g, gridMat));
+          }
+
+          // Price-to-3D-Y mapping (Daily Open = 0.0, Manip Low = -3.1, PDH = +4.2)
+          const Y_OPEN = 0.0;
+          const Y_ACC_LO = -0.55;
+          const Y_ACC_HI = 0.55;
+          const Y_PDH = 4.2;
+
+          // Helper for dashed horizontal 3D anchor lines
+          function makeDashedLine(yVal, x0, x1, colorHex) {
+            const grp = new THREE.Group();
+            const mat = new THREE.MeshBasicMaterial({ color: colorHex, transparent: true, opacity: 0.85 });
+            for (let x = x0; x < x1; x += 0.55) {
+              const seg = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.045, 0.045), mat);
+              seg.position.set(x + 0.16, yVal, 0);
+              grp.add(seg);
+            }
+            grp.userData = { mat };
+            stage.add(grp);
+            return grp;
+          }
+
+          const dailyOpenLine = makeDashedLine(Y_OPEN, -8.5, 8.8, 0xE5E7EB);
+          const pdhLine = makeDashedLine(Y_PDH, -8.5, 8.8, 0xE5E7EB);
+          pdhLine.visible = false;
+
+          // 3D Translucent Pale Slate-Blue Accumulation Chamber (#38BDF8 @ 20% opacity)
+          const accW = 5.8, accH = (Y_ACC_HI - Y_ACC_LO);
+          const accGeo = new THREE.BoxGeometry(accW, accH, 1.35);
+          const accMat = new THREE.MeshBasicMaterial({
+            color: 0x38BDF8, transparent: true, opacity: 0.20, depthWrite: false
+          });
+          const accBox = new THREE.Mesh(accGeo, accMat);
+          accBox.position.set(-5.4, Y_OPEN, 0);
+          const accEdges = new THREE.LineSegments(
+            new THREE.EdgesGeometry(accGeo),
+            new THREE.LineBasicMaterial({ color: 0x38BDF8, transparent: true, opacity: 0.55 })
+          );
+          accBox.add(accEdges);
+          accBox.scale.x = 0.001;
+          accBox.visible = false;
+          stage.add(accBox);
+
+          // 21 3D Extruded Candlesticks (open, high, low, close, phase)
+          const CANDLES = [
+            // Phase 1: Accumulation (8 tight sideways candles around Daily Open = 0.0)
+            [ 0.00,  0.32, -0.28,  0.22, "accum"],
+            [ 0.22,  0.42, -0.18, -0.10, "accum"],
+            [-0.10,  0.30, -0.38,  0.14, "accum"],
+            [ 0.14,  0.44, -0.26, -0.16, "accum"],
+            [-0.16,  0.34, -0.40,  0.24, "accum"],
+            [ 0.24,  0.48, -0.12,  0.04, "accum"],
+            [ 0.04,  0.42, -0.28,  0.30, "accum"],
+            [ 0.30,  0.48, -0.22, -0.08, "accum"],
+            // Phase 2: Manipulation / Judas Swing (5 crimson candles sweeping below Open & Range Low)
+            [-0.08,  0.04, -1.05, -0.92, "manip"],
+            [-0.92, -0.72, -1.88, -1.68, "manip"],
+            [-1.68, -1.45, -2.55, -2.32, "manip"],
+            [-2.32, -2.02, -3.15, -2.10, "manip"], // Deep Judas sweep wick!
+            [-2.10, -1.05, -2.38, -1.18, "manip"], // Reversal shift
+            // Phase 3: Distribution (8 tall sage-teal candles surging through Open to PDH = +4.2)
+            [-1.18,  0.25, -1.35,  0.15, "dist"],
+            [ 0.15,  1.20, -0.05,  1.05, "dist"],
+            [ 1.05,  1.82,  0.80,  1.58, "dist"],
+            [ 1.58,  2.48,  1.35,  2.30, "dist"],
+            [ 2.30,  2.98,  2.05,  2.80, "dist"],
+            [ 2.80,  3.55,  2.55,  3.35, "dist"],
+            [ 3.35,  4.02,  3.12,  3.82, "dist"],
+            [ 3.82,  4.48,  3.62,  4.32, "dist"]
+          ];
+
+          const candleObjs = [];
+          const startX = -7.9;
+          const stepX = 0.72;
+
+          CANDLES.forEach((c, idx) => {
+            const [op, hi, lo, cl, phase] = c;
+            const grp = new THREE.Group();
+            const x = startX + idx * stepX;
+            grp.position.set(x, 0, 0);
+
+            let hex = 0xE5E7EB;
+            if (phase === "accum") hex = cl >= op ? 0xE5E7EB : 0x9CA3AF;
+            else if (phase === "manip") hex = cl <= op ? 0xD64545 : 0x2A8C7A;
+            else hex = 0x2A8C7A;
+
+            const bodyMat = new THREE.MeshStandardMaterial({
+              color: hex, roughness: 0.35, metalness: 0.35, transparent: true, opacity: 1.0
+            });
+            const body = new THREE.Mesh(new THREE.BoxGeometry(0.42, 1.0, 0.42), bodyMat);
+            const wick = new THREE.Mesh(
+              new THREE.CylinderGeometry(0.032, 0.032, 1.0, 8),
+              new THREE.MeshBasicMaterial({ color: hex, transparent: true, opacity: 0.92 })
+            );
+            grp.add(body);
+            grp.add(wick);
+            grp.visible = false;
+            stage.add(grp);
+            candleObjs.push({ grp, body, wick, data: c, x });
+          });
+
+          // 3D Pale Slate-Blue Sweep Pulse Rings at Judas Swing Low (Candle #11)
+          const sweepX = startX + 11 * stepX;
+          const sweepRings = [];
+          for (let k = 0; k < 2; k++) {
+            const rMat = new THREE.MeshBasicMaterial({
+              color: 0x38BDF8, transparent: true, opacity: 0.0, side: THREE.DoubleSide
+            });
+            const ring = new THREE.Mesh(new THREE.RingGeometry(0.28, 0.36, 36), rMat);
+            ring.position.set(sweepX, -3.15, 0.35);
+            stage.add(ring);
+            sweepRings.push({ mesh: ring, mat: rMat });
+          }
+
+          // Live 3D Hero Daily Candle Builder on right side (x = +8.1)
+          const heroGrp = new THREE.Group();
+          heroGrp.position.set(8.2, 0, 0);
+          const heroMat = new THREE.MeshStandardMaterial({ color: 0xE5E7EB, roughness: 0.3, metalness: 0.4 });
+          const heroBody = new THREE.Mesh(new THREE.BoxGeometry(0.82, 1.0, 0.82), heroMat);
+          const heroWickMat = new THREE.MeshBasicMaterial({ color: 0xE5E7EB });
+          const heroWick = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.055, 1.0, 10), heroWickMat);
+          heroGrp.add(heroBody);
+          heroGrp.add(heroWick);
+          heroGrp.visible = false;
+          stage.add(heroGrp);
+
+          // --- 2D SAFE-ZONE EDITORIAL HUD & ANNOTATIONS ---
+          const hud = document.getElementById("hud");
+          const ctx = hud.getContext("2d");
+
+          function drawSpaced(text, cx, y, font, color, tracking, alpha) {
+            ctx.save();
+            ctx.globalAlpha = clamp01(alpha);
+            ctx.font = font;
+            ctx.fillStyle = color;
+            ctx.textAlign = "left";
+            const chars = [...text];
+            const ws = chars.map(ch => ctx.measureText(ch).width);
+            const tot = ws.reduce((a, b) => a + b, 0) + tracking * Math.max(0, chars.length - 1);
+            let x = cx - tot / 2;
+            for (let i = 0; i < chars.length; i++) {
+              ctx.fillText(chars[i], x, y);
+              x += ws[i] + tracking;
+            }
+            ctx.restore();
+          }
+
+          function proj3D(x, y, z) {
+            const v = new THREE.Vector3(x, y, z);
+            v.project(camera);
+            return [(v.x * 0.5 + 0.5) * W, (-v.y * 0.5 + 0.5) * H];
+          }
+
+          function drawPill(text, x, y, color, alpha, align="center") {
+            if (alpha <= 0.02) return;
+            ctx.save();
+            ctx.globalAlpha = clamp01(alpha);
+            ctx.font = `700 22px ${SANS}`;
+            const tw = ctx.measureText(text).width;
+            const pw = tw + 34, ph = 42;
+            const bx = align === "left" ? x : (align === "right" ? x - pw : x - pw / 2);
+            const by = y - ph / 2;
+            ctx.beginPath(); ctx.roundRect(bx, by, pw, ph, 10);
+            ctx.fillStyle = "rgba(11,11,11,0.82)"; ctx.fill();
+            ctx.strokeStyle = color; ctx.lineWidth = 1.8; ctx.stroke();
+            ctx.fillStyle = color;
+            ctx.textAlign = "center"; ctx.textBaseline = "middle";
+            ctx.fillText(text, bx + pw / 2, y + 1);
+            ctx.restore();
+          }
+
+          function drawHUD(t) {
+            ctx.clearRect(0, 0, W, H);
+
+            // Subtle matte radial vignette (charcoal)
+            const vg = ctx.createRadialGradient(W/2, H*0.48, 280, W/2, H*0.50, H*0.68);
+            vg.addColorStop(0, "rgba(11,11,11,0)");
+            vg.addColorStop(1, "rgba(11,11,11,0.72)");
+            ctx.fillStyle = vg;
+            ctx.fillRect(0, 0, W, H);
+
+            // Subtle progress hairline at top of safe zone (Y = 224)
+            ctx.fillStyle = "rgba(229,231,235,0.08)";
+            ctx.fillRect(80, 224, W - 160, 3);
+            ctx.fillStyle = SAGE_TEAL;
+            ctx.fillRect(80, 224, (W - 160) * clamp01(t / TOTAL_DUR), 3);
+
+            // Bold spaced serif title & subtitle (strictly inside top safe zone >= 220px)
+            const tp = easeOut((t - 0.15) / 1.4);
+            const sp = easeOut((t - 1.0) / 1.4);
+            drawSpaced("POWER OF THREE (AMD)", W/2, 296 + (1 - tp) * 22, `700 54px ${SERIF}`, PLATINUM, 4.5, tp);
+            drawSpaced("ACCUMULATION  •  MANIPULATION  •  DISTRIBUTION", W/2, 348 + (1 - sp) * 16, `600 21px ${SANS}`, TITANIUM, 3.0, sp * 0.9);
+
+            // Project 3D anchor coordinates for razor-sharp, non-overlapping labels
+            const pOpen = easeOut((t - (T.accum.start - 0.8)) / 1.8);
+            if (pOpen > 0.05) {
+              const [ox, oy] = proj3D(-8.3, Y_OPEN + 0.55, 0);
+              drawPill("DAILY OPEN", Math.max(76, ox), Math.min(1380, Math.max(430, oy)), PLATINUM, pOpen * 0.92, "left");
+            }
+
+            const pAcc = easeOut((t - (T.accum.start + 1.0)) / 1.4);
+            if (pAcc > 0.05) {
+              const [ax, ay] = proj3D(-5.4, Y_ACC_HI + 0.85, 0);
+              drawPill("1. ACCUMULATION", Math.max(200, Math.min(W - 200, ax)), Math.max(440, ay), SLATE_BLU, pAcc, "center");
+            }
+
+            const pMan = easeOut((t - (T.manip.start + 1.6)) / 1.4);
+            if (pMan > 0.05) {
+              const [mx, my] = proj3D(sweepX, -3.85, 0);
+              drawPill("2. MANIPULATION (JUDAS SWING)", Math.max(260, Math.min(W - 260, mx)), Math.min(1395, my), CRIMSON, pMan, "center");
+            }
+
+            const pPdh = easeOut((t - (T.dist.start + 1.2)) / 1.6);
+            if (pPdh > 0.05) {
+              const [px, py] = proj3D(-8.3, Y_PDH + 0.55, 0);
+              drawPill("PDH (BSL)", Math.max(76, px), Math.max(420, py), PLATINUM, pPdh * 0.95, "left");
+            }
+
+            const pDist = easeOut((t - (T.dist.start + 2.4)) / 1.5);
+            if (pDist > 0.05) {
+              const [dx, dy] = proj3D(3.8, 2.95, 0);
+              drawPill("3. DISTRIBUTION", Math.min(W - 190, Math.max(240, dx)), Math.max(460, dy), SAGE_TEAL, pDist, "center");
+            }
+
+            if (heroGrp.visible) {
+              const [hx, hy] = proj3D(8.2, -3.9, 0);
+              drawPill("1D CANDLE", Math.min(W - 110, hx), Math.min(1395, hy), TITANIUM, easeOut((t - T.accum.start) / 1.5) * 0.85, "center");
+            }
+
+            // Final subtitle strictly above the single persistent footer (outro)
+            if (t >= T.outro.start - 0.5) {
+              const op = easeOut((t - (T.outro.start - 0.5)) / 1.5);
+              drawSpaced("ACCUMULATE  •  MANIPULATE  •  DISTRIBUTE", W/2, 1485 + (1 - op) * 16, `700 26px ${SANS}`, PLATINUM, 3.8, op);
+            }
+
+            // ONE SINGLE persistent neutral footer inside safe zone (bottom 320px clear, NO @ handles)
+            drawSpaced("LIQUIDITY DECODED HQ", W/2, 1558, `700 22px ${SANS}`, PLATINUM, 5.5, 0.62);
+          }
+
+          window.renderFrame = function(t) {
+            // Smooth camera choreography tracking AMD phases
+            const aS = T.accum.start, aE = T.accum.end;
+            const mS = T.manip.start, mE = T.manip.end;
+            const dS = T.dist.start,  dE = T.dist.end;
+            const oS = T.outro.start;
+
+            let camX = 0.0, camY = 0.8, camZ = 27.5, lookX = 0.0, lookY = 0.6;
+            if (t < aS) {
+              const p = easeOut(t / Math.max(0.1, aS));
+              camX = -3.0 + p * 3.0; camY = 1.6 - p * 0.8; camZ = 29.0 - p * 2.0;
+            } else if (t < mS) {
+              const p = easeOut((t - aS) / Math.max(0.1, mS - aS));
+              camX = -3.2 + p * 1.4; camY = 0.4; camZ = 23.5 - p * 1.5;
+              lookX = -4.5 + p * 1.5; lookY = 0.0;
+            } else if (t < dS) {
+              const p = easeOut((t - mS) / Math.max(0.1, dS - mS));
+              camX = -1.8 + p * 2.2; camY = 0.4 - p * 2.0; camZ = 22.0 + p * 1.0;
+              lookX = -1.2 + p * 1.2; lookY = -0.2 - p * 1.4;
+            } else if (t < oS) {
+              const p = easeOut((t - dS) / Math.max(0.1, oS - dS));
+              camX = 0.4 + p * 2.6; camY = -1.6 + p * 3.8; camZ = 23.0 + p * 3.5;
+              lookX = 0.5 + p * 1.4; lookY = -1.2 + p * 2.6;
+            } else {
+              const p = easeOut((t - oS) / Math.max(0.1, TOTAL_DUR - oS));
+              camX = 3.0 - p * 2.4; camY = 2.2 - p * 1.0; camZ = 26.5 + p * 3.0;
+              lookX = 1.0 - p * 0.8; lookY = 1.0 - p * 0.4;
+            }
+            camera.position.set(camX, camY, camZ);
+            camera.lookAt(lookX, lookY, 0);
+
+            // Daily Open line + Accumulation Box
+            const openP = easeOut((t - (aS - 0.8)) / 1.8);
+            dailyOpenLine.visible = openP > 0.01;
+            dailyOpenLine.userData.mat.opacity = 0.82 * openP;
+
+            const boxP = easeOut((t - (aS + 0.6)) / 1.8);
+            accBox.visible = boxP > 0.01;
+            accBox.scale.x = Math.max(0.001, boxP);
+
+            // PDH line
+            const pdhP = easeOut((t - (dS + 1.0)) / 1.8);
+            pdhLine.visible = pdhP > 0.01;
+            pdhLine.userData.mat.opacity = 0.85 * pdhP;
+
+            // Animate 21 3D candlesticks smoothly with ease-out cubic
+            candleObjs.forEach((obj, idx) => {
+              const [op, hi, lo, cl, phase] = obj.data;
+              let cs, cd;
+              if (phase === "accum") {
+                cs = aS + 0.8 + (idx / 8.0) * (aE - aS - 1.4);
+                cd = 0.9;
+              } else if (phase === "manip") {
+                cs = mS + 0.6 + ((idx - 8) / 5.0) * (mE - mS - 1.4);
+                cd = 1.4;
+              } else {
+                cs = dS + 0.5 + ((idx - 13) / 8.0) * (dE - dS - 1.4);
+                cd = 1.15;
+              }
+              const cp = easeOut((t - cs) / cd);
+              if (cp <= 0.01) { obj.grp.visible = false; return; }
+              obj.grp.visible = true;
+
+              const curHi = op + (hi - op) * cp;
+              const curLo = op + (lo - op) * cp;
+              const curCl = op + (cl - op) * cp;
+              const bh = Math.max(0.08, Math.abs(curCl - op));
+              const wh = Math.max(0.10, curHi - curLo);
+
+              obj.body.scale.y = bh;
+              obj.body.position.y = (op + curCl) * 0.5;
+              obj.wick.scale.y = wh;
+              obj.wick.position.y = (curHi + curLo) * 0.5;
+            });
+
+            // Sweep pulse rings at Judas Swing low
+            const sweepStart = mS + (mE - mS) * 0.52;
+            sweepRings.forEach((sr, k) => {
+              if (t < sweepStart) { sr.mat.opacity = 0; return; }
+              const rp = ((t - sweepStart) * 0.55 + k * 0.5) % 1.0;
+              const sc = 0.8 + rp * 3.4;
+              sr.mesh.scale.set(sc, sc, 1);
+              sr.mat.opacity = (1.0 - rp) * 0.65 * easeOut((t - sweepStart) / 0.8);
+            });
+
+            // Live 3D Hero Daily Candle (shows Open -> Crimson Lower Wick -> Sage-Teal Expansion)
+            if (t >= aS) {
+              heroGrp.visible = true;
+              let hHi = 0.48 * easeOut((t - aS) / 4.0);
+              let hLo = -0.35 * easeOut((t - aS) / 4.0);
+              let hCl = 0.12 * Math.sin(t * 1.4);
+              let hCol = 0xE5E7EB;
+
+              if (t >= mS) {
+                const mp = easeOut((t - mS) / Math.max(0.1, (mE - mS) * 0.75));
+                hLo = Math.min(hLo, -0.35 - 2.80 * mp);
+                hCl = -2.2 * mp + 1.05 * easeOut((t - (mS + (mE - mS) * 0.65)) / 3.0);
+                hCol = 0xD64545;
+              }
+              if (t >= dS) {
+                const dp = easeOut((t - dS) / Math.max(0.1, (dE - dS) * 0.92));
+                hHi = Math.max(hHi, 0.48 + 4.0 * dp);
+                hCl = -1.15 + 5.47 * dp;
+                hCol = hCl >= 0 ? 0x2A8C7A : 0xD64545;
+              }
+              heroMat.color.setHex(hCol);
+              heroWickMat.color.setHex(hCol);
+              heroBody.scale.y = Math.max(0.12, Math.abs(hCl));
+              heroBody.position.y = hCl * 0.5;
+              heroWick.scale.y = Math.max(0.2, hHi - hLo);
+              heroWick.position.y = (hHi + hLo) * 0.5;
+            }
+
+            renderer.render(scene, camera);
+            drawHUD(t);
+          };
+          </script></body></html>
+          '''
+
+          html_out = HTML.replace("__TIMINGS_JSON__", json.dumps(timings)).replace("__TOTAL_DUR__", f"{total_dur:.3f}")
+          with open("day20.html", "w", encoding="utf-8") as f:
+              f.write(html_out)
+
+          # 4. Render 30 FPS Three.js WebGL frames via SwiftShader directly into FFmpeg
+          fps = 30
+          total_frames = int(math.ceil(total_dur * fps))
+          print(f"Rendering {total_frames} 3D Institutional frames -> day20_power_of_three.mp4")
+
+          ffmpeg_cmd = [
+              "ffmpeg", "-y",
+              "-f", "image2pipe", "-vcodec", "mjpeg", "-r", str(fps), "-i", "-",
+              "-i", "mix_day20.wav",
+              "-c:v", "libx264", "-preset", "fast", "-crf", "20",
+              "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
+              "-movflags", "+faststart", "-shortest", "day20_power_of_three.mp4"
+          ]
+          proc = subprocess.Popen(ffmpeg_cmd, stdin=subprocess.PIPE)
+
+          with sync_playwright() as p:
+              browser = p.chromium.launch(args=[
+                  "--use-gl=angle",
+                  "--use-angle=swiftshader",
+                  "--enable-webgl",
+                  "--ignore-gpu-blocklist"
+              ])
+              page = browser.new_page(viewport={"width": 1080, "height": 1920})
+              page.goto("file://" + os.path.abspath("day20.html"))
+              page.evaluate("() => document.fonts.ready")
+              for frame in range(total_frames):
+                  t = frame / float(fps)
+                  page.evaluate(f"window.renderFrame({t:.4f})")
+                  jpg = page.screenshot(type="jpeg", quality=92)
+                  proc.stdin.write(jpg)
+              browser.close()
+
+          proc.stdin.close()
+          ret = proc.wait()
+          if ret != 0:
+              raise RuntimeError(f"FFmpeg failed with exit code {ret}")
+          print("DONE: day20_power_of_three.mp4")
+          EOF
+
+      - name: Save Day 20 Power of Three MP4 to download
+        uses: actions/upload-artifact@v4
+        with:
+          name: day20_power_of_three
+          path: day20_power_of_three.mp4
