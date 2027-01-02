@@ -1,0 +1,1042 @@
+name: Day 21 — Jim Simons Story (LIQUIDITY DECODED HQ Premium)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install system dependencies (FFmpeg + espeak-ng)
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y ffmpeg espeak-ng
+
+      - name: Install Python packages & Playwright Chromium
+        run: |
+          pip install --upgrade pip
+          pip install kokoro-onnx soundfile numpy playwright
+          playwright install chromium
+          playwright install-deps chromium
+
+      - name: Download Kokoro ONNX offline voice models & Google Fonts
+        run: |
+          mkdir -p assets/fonts
+          curl -L -o kokoro-v1.0.fp16.onnx \
+            "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.1/kokoro-v1.0.fp16.onnx"
+          curl -L -o voices-v1.0.bin \
+            "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.1/voices-v1.0.bin"
+          curl -L -o assets/fonts/JetBrainsMono.ttf \
+            "https://raw.githubusercontent.com/google/fonts/main/ofl/jetbrainsmono/JetBrainsMono%5Bwght%5D.ttf"
+          curl -L -o assets/fonts/Inter.ttf \
+            "https://raw.githubusercontent.com/google/fonts/main/ofl/inter/Inter%5Bopsz%2Cwght%5D.ttf"
+
+      - name: Generate Premium Day 21 Video (Audio + HTML5 Canvas + FFmpeg)
+        run: |
+          cat << 'PYEOF' > build_day21.py
+          import math
+          import os
+          import subprocess
+          import numpy as np
+          import soundfile as sf
+          from kokoro_onnx import Kokoro
+          from playwright.sync_api import sync_playwright
+
+          WIDTH = 1080
+          HEIGHT = 1920
+          FPS = 30
+          TARGET_DURATION = 20.0
+          SR = 44100
+
+          SCENES = [
+              {
+                  "id": "hook",
+                  "start": 0.0,
+                  "end": 3.5,
+                  "text": "He fired every Wall Street trader and replaced them with code.",
+              },
+              {
+                  "id": "secret",
+                  "start": 3.5,
+                  "end": 8.0,
+                  "text": "In 1988, mathematician Jim Simons built a team of physicists, not bankers.",
+              },
+              {
+                  "id": "payoff",
+                  "start": 8.0,
+                  "end": 12.5,
+                  "text": "No gut feelings. No news. His fund averaged roughly sixty-six percent a year before fees.",
+              },
+              {
+                  "id": "lesson",
+                  "start": 12.5,
+                  "end": 16.5,
+                  "text": "Wall Street predicts. The algorithm executes rules without emotion.",
+              },
+              {
+                  "id": "cta",
+                  "start": 16.5,
+                  "end": 20.0,
+                  "text": "Code your rules. Cut the emotion. Follow for daily frameworks.",
+              },
+          ]
+
+          def resample_linear(audio: np.ndarray, orig_sr: int, target_sr: int) -> np.ndarray:
+              if orig_sr == target_sr:
+                  return audio.astype(np.float32)
+              n_out = int(round(len(audio) * target_sr / orig_sr))
+              x_old = np.linspace(0.0, 1.0, len(audio), endpoint=False)
+              x_new = np.linspace(0.0, 1.0, n_out, endpoint=False)
+              return np.interp(x_new, x_old, audio).astype(np.float32)
+
+          def build_audio():
+              print("[1/3] Synthesizing offline Kokoro TTS voiceover...")
+              kokoro = Kokoro("kokoro-v1.0.fp16.onnx", "voices-v1.0.bin")
+
+              placed = []
+              cursor = 0.0
+              for s in SCENES:
+                  samples, orig_sr = kokoro.create(
+                      s["text"],
+                      voice="am_michael",
+                      speed=1.06,
+                      lang="en-us",
+                  )
+                  samples_44k = resample_linear(samples, orig_sr, SR)
+                  # Trim tiny leading/trailing silence
+                  nz = np.where(np.abs(samples_44k) > 0.004)[0]
+                  if len(nz) > 0:
+                      samples_44k = samples_44k[max(0, nz[0] - 800): min(len(samples_44k), nz[-1] + 1200)]
+
+                  start_t = max(s["start"], cursor + 0.08) if cursor > 0 else s["start"]
+                  placed.append((start_t, samples_44k))
+                  cursor = start_t + len(samples_44k) / SR
+
+              total_dur = max(TARGET_DURATION, cursor + 0.30)
+              n_total = int(round(total_dur * SR))
+
+              # Voiceover stereo track
+              vo_mono = np.zeros(n_total, dtype=np.float64)
+              for start_t, seg in placed:
+                  i0 = int(round(start_t * SR))
+                  i1 = min(n_total, i0 + len(seg))
+                  vo_mono[i0:i1] += seg[: i1 - i0]
+
+              # Normalize voiceover cleanly to -1.5 dBFS peak
+              peak = np.max(np.abs(vo_mono)) + 1e-8
+              vo_mono = (vo_mono / peak) * 0.84
+              vo_stereo = np.stack([vo_mono, vo_mono], axis=1).astype(np.float32)
+
+              # Save standalone voiceover_day21.mp3
+              sf.write("voiceover_day21.wav", vo_stereo, SR)
+              subprocess.run(
+                  ["ffmpeg", "-y", "-i", "voiceover_day21.wav", "-b:a", "192k", "voiceover_day21.mp3"],
+                  check=True,
+                  stdout=subprocess.DEVNULL,
+                  stderr=subprocess.DEVNULL,
+              )
+
+              print("[2/3] Synthesizing dark synth-pulse ambient bed + terminal SFX...")
+              t = np.linspace(0.0, total_dur, n_total, endpoint=False, dtype=np.float64)
+
+              # Subtle dark synth-pulse ambient bed (8% volume)
+              pulse_env = 0.70 + 0.30 * np.sin(2.0 * np.pi * 2.0 * t)
+              drone = (
+                  0.52 * np.sin(2.0 * np.pi * 55.0 * t)
+                  + 0.30 * np.sin(2.0 * np.pi * 82.41 * t + 0.4)
+                  + 0.18 * np.sin(2.0 * np.pi * 110.0 * t + 1.1)
+              ) * pulse_env
+              fade_in = np.clip(t / 0.75, 0.0, 1.0)
+              fade_out = np.clip((total_dur - t) / 1.0, 0.0, 1.0)
+              bed = 0.08 * drone * fade_in * fade_out
+
+              left = bed.copy()
+              right = bed.copy()
+
+              # Subtle low-end transition swooshes on scene cuts
+              for cut_t in [3.5, 8.0, 12.5, 16.5]:
+                  s0 = int((cut_t - 0.12) * SR)
+                  slen = int(0.28 * SR)
+                  if 0 <= s0 and s0 + slen < n_total:
+                      lt = np.linspace(0.0, 0.28, slen, endpoint=False)
+                      sw = np.sin(2.0 * np.pi * (95.0 + 140.0 * lt) * lt) * np.sin(np.pi * lt / 0.28)
+                      left[s0:s0 + slen] += 0.09 * sw
+                      right[s0:s0 + slen] += 0.09 * sw
+
+              # Crisp soft keyboard/digital 'tick' SFX during code typing (~3.5s - 6.5s)
+              rng = np.random.default_rng(2027)
+              for idx, tt in enumerate(np.arange(3.58, 6.48, 0.112)):
+                  jt = tt + rng.uniform(-0.014, 0.014)
+                  s0 = int(jt * SR)
+                  tlen = int(0.026 * SR)
+                  if 0 <= s0 and s0 + tlen < n_total:
+                      lt = np.linspace(0.0, 0.026, tlen, endpoint=False)
+                      freq = 1680.0 + (idx % 4) * 190.0
+                      click = (
+                          0.72 * np.sin(2.0 * np.pi * freq * lt)
+                          + 0.28 * rng.normal(0.0, 0.45, tlen)
+                      ) * np.exp(-lt * 170.0)
+                      pan = 0.42 if idx % 2 == 0 else 0.58
+                      left[s0:s0 + tlen] += 0.14 * click * (1.0 - pan) * 1.6
+                      right[s0:s0 + tlen] += 0.14 * click * pan * 1.6
+
+              # Deep rising chime when 66% GROSS RETURN locks in (~11.5s)
+              c0 = int(11.42 * SR)
+              clen = int(1.50 * SR)
+              if c0 + clen < n_total:
+                  ct = np.linspace(0.0, 1.50, clen, endpoint=False)
+                  f_sweep = 196.0 + 196.0 * (1.0 - np.exp(-ct * 4.2))
+                  phase = 2.0 * np.pi * np.cumsum(f_sweep) / SR
+                  env = np.clip(ct / 0.07, 0.0, 1.0) * np.exp(-ct * 2.1)
+                  chime = (
+                      0.54 * np.sin(phase)
+                      + 0.30 * np.sin(2.0 * np.pi * 587.33 * ct)
+                      + 0.16 * np.sin(2.0 * np.pi * 783.99 * ct)
+                  ) * env
+                  left[c0:c0 + clen] += 0.24 * chime
+                  right[c0:c0 + clen] += 0.24 * chime
+
+              # Mix voiceover + bed/SFX with gentle soft-clip protection
+              mix_l = np.tanh((vo_mono + left) * 0.96)
+              mix_r = np.tanh((vo_mono + right) * 0.96)
+              mix_stereo = np.stack([mix_l, mix_r], axis=1).astype(np.float32)
+              sf.write("final_audio.wav", mix_stereo, SR)
+              print(f"Audio ready: total duration = {total_dur:.2f}s")
+              return total_dur
+
+          HTML_TEMPLATE = r"""<!DOCTYPE html>
+          <html>
+          <head>
+          <meta charset="utf-8">
+          <style>
+            @font-face {
+              font-family: 'JBMono';
+              src: url('assets/fonts/JetBrainsMono.ttf') format('truetype');
+              font-weight: 100 900;
+            }
+            @font-face {
+              font-family: 'InterUI';
+              src: url('assets/fonts/Inter.ttf') format('truetype');
+              font-weight: 100 900;
+            }
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            body { width: 1080px; height: 1920px; overflow: hidden; background: #0D1117; }
+            canvas { display: block; width: 1080px; height: 1920px; }
+          </style>
+          </head>
+          <body>
+          <canvas id="c" width="1080" height="1920"></canvas>
+          <script>
+          const W = 1080, H = 1920;
+          const SAFE_TOP = 220, SAFE_BOT = 1600, SAFE_L = 72, SAFE_R = 1008, SAFE_W = SAFE_R - SAFE_L;
+
+          // Strict Palette — Zero Yellow, Zero Gold
+          const COL = {
+            bg: '#0D1117',
+            card: 'rgba(22, 27, 34, 0.94)',
+            cardHeader: 'rgba(28, 33, 40, 0.98)',
+            border: '#30363D',
+            platinum: '#E6EDF3',
+            slate: '#8B949E',
+            sage: '#2EA043',
+            sageBright: '#3FB950',
+            crimson: '#F85149',
+            cyan: '#58A6FF',
+          };
+
+          const canvas = document.getElementById('c');
+          const ctx = canvas.getContext('2d');
+
+          const clamp = (x, lo=0, hi=1) => Math.max(lo, Math.min(hi, x));
+          const easeOutCubic = (t) => { t = clamp(t); return 1 - Math.pow(1 - t, 3); };
+
+          function pulseZoom(t) {
+            const beats = [0.22, 3.70, 11.50, 12.70, 16.70];
+            let s = 1.0;
+            for (const b of beats) {
+              const dt = t - b;
+              if (dt >= 0 && dt <= 0.42) {
+                const p = dt < 0.14 ? easeOutCubic(dt / 0.14) : 1 - easeOutCubic((dt - 0.14) / 0.28);
+                s = Math.max(s, 1.0 + 0.03 * p);
+              }
+            }
+            return s;
+          }
+
+          function roundRect(x, y, w, h, r) {
+            ctx.beginPath();
+            ctx.moveTo(x + r, y);
+            ctx.arcTo(x + w, y, x + w, y + h, r);
+            ctx.arcTo(x + w, y + h, x, y + h, r);
+            ctx.arcTo(x, y + h, x, y, r);
+            ctx.arcTo(x, y, x + w, y, r);
+            ctx.closePath();
+          }
+
+          function drawBackground(t) {
+            ctx.fillStyle = COL.bg;
+            ctx.fillRect(0, 0, W, H);
+
+            // Subtle radial depth glow in center
+            const rad = ctx.createRadialGradient(W/2, H*0.46, 60, W/2, H*0.46, 780);
+            rad.addColorStop(0, 'rgba(88, 166, 255, 0.055)');
+            rad.addColorStop(0.55, 'rgba(46, 160, 67, 0.02)');
+            rad.addColorStop(1, 'rgba(13, 17, 23, 0)');
+            ctx.fillStyle = rad;
+            ctx.fillRect(0, 0, W, H);
+
+            // Faint code-editor grid lines (4% opacity)
+            ctx.strokeStyle = 'rgba(230, 237, 243, 0.04)';
+            ctx.lineWidth = 1;
+            const step = 48;
+            const driftY = (t * 8) % step;
+            ctx.beginPath();
+            for (let x = 0; x <= W; x += step) {
+              ctx.moveTo(x, SAFE_TOP - 40);
+              ctx.lineTo(x, SAFE_BOT + 40);
+            }
+            for (let y = SAFE_TOP - 40 + driftY; y <= SAFE_BOT + 40; y += step) {
+              ctx.moveTo(0, y);
+              ctx.lineTo(W, y);
+            }
+            ctx.stroke();
+
+            // Subtle ambient code hex particles drifting vertically
+            ctx.font = '500 18px JBMono, monospace';
+            ctx.fillStyle = 'rgba(139, 148, 158, 0.075)';
+            const tokens = ['0x66A', 'SIG_OK', 'ALPHA', 'VAR_0', 'EXEC', 'MED88', 'QUANT', 'DATA'];
+            for (let i = 0; i < 12; i++) {
+              const px = 88 + ((i * 197) % 880);
+              const py = SAFE_TOP + ((i * 163 + t * (28 + (i % 4) * 9)) % (SAFE_BOT - SAFE_TOP - 100));
+              ctx.fillText(tokens[i % tokens.length], px, py);
+            }
+
+            // Subtle CRT scanlines
+            ctx.fillStyle = 'rgba(0, 0, 0, 0.07)';
+            for (let y = 0; y < H; y += 4) {
+              ctx.fillRect(0, y, W, 1);
+            }
+
+            // CRT Vignette
+            const vig = ctx.createRadialGradient(W/2, H/2, 340, W/2, H/2, 1180);
+            vig.addColorStop(0, 'rgba(0,0,0,0)');
+            vig.addColorStop(1, 'rgba(0,0,0,0.52)');
+            ctx.fillStyle = vig;
+            ctx.fillRect(0, 0, W, H);
+          }
+
+          function drawPersistentChrome(t, totalDur) {
+            // Top terminal status line inside safe zone
+            ctx.font = '500 22px JBMono, monospace';
+            ctx.textAlign = 'left';
+            ctx.fillStyle = 'rgba(139, 148, 158, 0.78)';
+            ctx.fillText('repo: medallion_1988 // main', SAFE_L, SAFE_TOP + 26);
+
+            ctx.textAlign = 'right';
+            ctx.fillStyle = 'rgba(88, 166, 255, 0.85)';
+            ctx.fillText(`t=${t.toFixed(2).padStart(5, '0')}s`, SAFE_R, SAFE_TOP + 26);
+
+            // Crisp progress bar
+            const barY = SAFE_TOP + 46;
+            roundRect(SAFE_L, barY, SAFE_W, 4, 2);
+            ctx.fillStyle = 'rgba(48, 54, 61, 0.75)';
+            ctx.fill();
+
+            const pw = SAFE_W * clamp(t / Math.max(totalDur, 1));
+            if (pw > 2) {
+              roundRect(SAFE_L, barY, pw, 4, 2);
+              ctx.fillStyle = COL.cyan;
+              ctx.shadowColor = 'rgba(88, 166, 255, 0.55)';
+              ctx.shadowBlur = 10;
+              ctx.fill();
+              ctx.shadowBlur = 0;
+            }
+
+            // ONE single subtle off-white persistent footer inside bottom safe zone (y=1560 <= 1600)
+            ctx.textAlign = 'center';
+            ctx.font = '500 24px JBMono, monospace';
+            ctx.fillStyle = 'rgba(230, 237, 243, 0.62)';
+            const spaced = 'LIQUIDITY DECODED HQ'.split('').join(' ');
+            ctx.fillText(spaced, W / 2, SAFE_BOT - 34);
+          }
+
+          // SCENE 1: 0.0s - 3.5s | Pattern-Interrupt Hook
+          function drawHook(lt) {
+            const p = easeOutCubic(lt / 0.42);
+            const yShift = (1 - p) * 65;
+
+            ctx.save();
+            ctx.globalAlpha = p;
+
+            // Main dark GitHub terminal card
+            const cx = SAFE_L, cy = 580 + yShift, cw = SAFE_W, ch = 560;
+            roundRect(cx, cy, cw, ch, 24);
+            ctx.fillStyle = COL.card;
+            ctx.shadowColor = 'rgba(88, 166, 255, 0.14)';
+            ctx.shadowBlur = 40;
+            ctx.fill();
+            ctx.shadowBlur = 0;
+            ctx.strokeStyle = 'rgba(88, 166, 255, 0.42)';
+            ctx.lineWidth = 2;
+            ctx.stroke();
+
+            // Header bar
+            ctx.save();
+            roundRect(cx, cy, cw, ch, 24);
+            ctx.clip();
+            ctx.fillStyle = COL.cardHeader;
+            ctx.fillRect(cx, cy, cw, 68);
+            ctx.strokeStyle = COL.border;
+            ctx.beginPath();
+            ctx.moveTo(cx, cy + 68);
+            ctx.lineTo(cx + cw, cy + 68);
+            ctx.stroke();
+            ctx.restore();
+
+            // Traffic dots (strictly no yellow/gold: crimson, cyan, sage)
+            [COL.crimson, COL.cyan, COL.sage].forEach((c, i) => {
+              ctx.beginPath();
+              ctx.arc(cx + 36 + i * 28, cy + 34, 8, 0, Math.PI * 2);
+              ctx.fillStyle = c;
+              ctx.fill();
+            });
+
+            ctx.textAlign = 'left';
+            ctx.font = '500 22px JBMono, monospace';
+            ctx.fillStyle = COL.slate;
+            ctx.fillText('terminal — medallion_engine.py', cx + 132, cy + 42);
+
+            // Fast-typing git commit line
+            const cmd = '$ git commit -m "remove human emotion"';
+            const n = Math.floor(clamp((lt - 0.12) / 1.25) * cmd.length);
+            ctx.font = '500 27px JBMono, monospace';
+            ctx.fillStyle = COL.slate;
+            ctx.fillText(cmd.slice(0, n), cx + 42, cy + 134);
+
+            // Bold monospace title slam: > JIM_SIMONS.py
+            const tp = easeOutCubic((lt - 0.08) / 0.32);
+            const tShift = (1 - tp) * -32;
+            ctx.save();
+            ctx.globalAlpha = tp;
+            ctx.font = '700 82px JBMono, monospace';
+            const fullTitle = '> JIM_SIMONS.py';
+            const tw = ctx.measureText(fullTitle).width;
+            const tx = (W - tw) / 2 - 14;
+            const ty = cy + 286 + tShift;
+
+            ctx.textAlign = 'left';
+            ctx.fillStyle = COL.cyan;
+            ctx.shadowColor = 'rgba(88, 166, 255, 0.55)';
+            ctx.shadowBlur = 18;
+            ctx.fillText('>', tx, ty);
+            ctx.shadowBlur = 0;
+
+            ctx.fillStyle = COL.platinum;
+            ctx.fillText(' JIM_SIMONS.py', tx + ctx.measureText('>').width, ty);
+
+            // Blinking cyan cursor
+            if (Math.floor(lt * 5.2) % 2 === 0 && tp > 0.35) {
+              ctx.fillStyle = COL.cyan;
+              ctx.shadowColor = 'rgba(88, 166, 255, 0.8)';
+              ctx.shadowBlur = 14;
+              ctx.fillRect(tx + tw + 14, ty - 66, 26, 76);
+              ctx.shadowBlur = 0;
+            }
+            ctx.restore();
+
+            // Subtitle fade in
+            const sp = easeOutCubic((lt - 0.55) / 0.50);
+            ctx.save();
+            ctx.globalAlpha = sp;
+            ctx.textAlign = 'center';
+            ctx.font = '700 34px InterUI, sans-serif';
+            ctx.fillStyle = COL.cyan;
+            ctx.fillText('THE CODE THAT BROKE WALL STREET', W / 2, cy + 392 + (1 - sp) * 20);
+
+            // Bottom tag
+            const mp = easeOutCubic((lt - 1.05) / 0.45);
+            ctx.globalAlpha = mp;
+            ctx.font = '500 23px JBMono, monospace';
+            ctx.fillStyle = COL.slate;
+            ctx.fillText('[1988] RENAISSANCE TECHNOLOGIES // MEDALLION', W / 2, cy + 480);
+            ctx.restore();
+
+            ctx.restore();
+          }
+
+          // SCENE 2: 3.5s - 8.0s | The Secret (GitHub Repo Visual)
+          function drawSecret(lt) {
+            const p = easeOutCubic(lt / 0.42);
+            const yOff = (1 - p) * 85;
+
+            ctx.save();
+            ctx.globalAlpha = p;
+            ctx.textAlign = 'center';
+            ctx.font = '700 28px JBMono, monospace';
+            ctx.fillStyle = COL.cyan;
+            ctx.fillText('01 // THE ARCHITECTURE', W / 2, 360 + yOff);
+
+            ctx.font = '800 56px InterUI, sans-serif';
+            ctx.fillStyle = COL.platinum;
+            ctx.fillText('Physicists, Not Bankers', W / 2, 434 + yOff);
+
+            const cx = SAFE_L, cy = 505 + yOff, cw = SAFE_W, ch = 840;
+            roundRect(cx, cy, cw, ch, 24);
+            ctx.fillStyle = COL.card;
+            ctx.fill();
+            ctx.strokeStyle = COL.border;
+            ctx.lineWidth = 2;
+            ctx.stroke();
+
+            // Header bar
+            ctx.save();
+            roundRect(cx, cy, cw, ch, 24);
+            ctx.clip();
+            ctx.fillStyle = COL.cardHeader;
+            ctx.fillRect(cx, cy, cw, 76);
+            ctx.strokeStyle = COL.border;
+            ctx.beginPath();
+            ctx.moveTo(cx, cy + 76);
+            ctx.lineTo(cx + cw, cy + 76);
+            ctx.stroke();
+            ctx.restore();
+
+            ctx.textAlign = 'left';
+            ctx.font = '600 26px JBMono, monospace';
+            ctx.fillStyle = COL.cyan;
+            ctx.fillText('$ git log --oneline -n 3', cx + 36, cy + 48);
+
+            // Commit history lines
+            const commits = [
+              ['a88f19c', 'git commit -m "remove human emotion"'],
+              ['b41d09e', 'init medallion_fund --year=1988'],
+              ['c92e71a', 'replace wall_street_gut with math'],
+            ];
+            ctx.font = '500 25px JBMono, monospace';
+            commits.forEach(([sha, msg], i) => {
+              const lp = clamp((lt - (0.18 + i * 0.36)) / 0.42);
+              if (lp <= 0) return;
+              const y = cy + 132 + i * 52;
+              ctx.fillStyle = COL.cyan;
+              ctx.fillText(sha, cx + 36, y);
+              ctx.fillStyle = COL.slate;
+              ctx.fillText(msg.slice(0, Math.floor(lp * msg.length)), cx + 168, y);
+            });
+
+            // Divider
+            const divY = cy + 292;
+            ctx.strokeStyle = COL.border;
+            ctx.beginPath();
+            ctx.moveTo(cx + 32, divY);
+            ctx.lineTo(cx + cw - 32, divY);
+            ctx.stroke();
+
+            ctx.font = '500 23px JBMono, monospace';
+            ctx.fillStyle = COL.slate;
+            ctx.fillText('DIFF // core_strategy.py', cx + 36, divY + 42);
+
+            // Diff rows
+            const diffs = [
+              { sym: '+', text: 'hiring: physicists, codebreakers', col: COL.sage, bg: 'rgba(46, 160, 67, 0.16)', t0: 1.25 },
+              { sym: '-', text: 'removed: ego, news, opinions', col: COL.crimson, bg: 'rgba(248, 81, 73, 0.16)', t0: 1.95 },
+              { sym: '+', text: 'rule: trust_the_data_only()', col: COL.sage, bg: 'rgba(46, 160, 67, 0.16)', t0: 2.65 },
+            ];
+
+            diffs.forEach((d, i) => {
+              const rp = easeOutCubic((lt - d.t0) / 0.40);
+              if (rp <= 0.01) return;
+              const ry = divY + 76 + i * 126;
+              const rx = cx + 30 + (1 - rp) * 34;
+              const rw = cw - 60;
+              const rh = 98;
+
+              ctx.save();
+              ctx.globalAlpha = rp;
+              roundRect(rx, ry, rw, rh, 14);
+              ctx.fillStyle = d.bg;
+              ctx.fill();
+
+              roundRect(rx, ry, 10, rh, 5);
+              ctx.fillStyle = d.col;
+              ctx.fill();
+
+              const full = `${d.sym} ${d.text}`;
+              const tp = clamp((lt - d.t0) / 0.62);
+              const vis = full.slice(0, Math.max(1, Math.floor(tp * full.length)));
+              ctx.font = '700 31px JBMono, monospace';
+              ctx.fillStyle = COL.platinum;
+              ctx.fillText(vis, rx + 30, ry + 60);
+
+              if (tp < 0.99) {
+                const vw = ctx.measureText(vis).width;
+                ctx.fillStyle = COL.cyan;
+                ctx.fillRect(rx + 30 + vw + 6, ry + 32, 14, 34);
+              }
+              ctx.restore();
+            });
+
+            // Footer summary inside card
+            const fp = easeOutCubic((lt - 3.30) / 0.42);
+            if (fp > 0) {
+              ctx.save();
+              ctx.globalAlpha = fp;
+              ctx.font = '600 25px JBMono, monospace';
+              ctx.fillStyle = COL.sageBright;
+              ctx.fillText('3 files changed, +2 rules, -1 emotion', cx + 36, cy + ch - 42);
+              ctx.restore();
+            }
+
+            ctx.restore();
+          }
+
+          // SCENE 3: 8.0s - 12.5s | Dopamine Payoff (Live Counter + Exponential Curve)
+          function drawPayoff(lt) {
+            const ep = easeOutCubic(lt / 0.36);
+            // Counter accelerates 0.0% -> 66.0% and locks at lt = 3.50s (global 11.5s)
+            const cp = easeOutCubic(clamp((lt - 0.12) / 3.38));
+            const val = 66.0 * cp;
+            const locked = lt >= 3.50;
+
+            ctx.save();
+            ctx.globalAlpha = ep;
+            ctx.textAlign = 'center';
+
+            ctx.font = '700 28px JBMono, monospace';
+            ctx.fillStyle = COL.cyan;
+            ctx.fillText('A N N U A L   R E T U R N', W / 2, 336);
+
+            // Massive live counter
+            const valStr = `${val.toFixed(1)}%`;
+            ctx.font = '800 168px JBMono, monospace';
+            if (locked) {
+              const flash = 1 - clamp((lt - 3.50) / 0.85);
+              ctx.shadowColor = `rgba(63, 185, 80, ${0.55 + 0.40 * flash})`;
+              ctx.shadowBlur = 32 + 24 * flash;
+              ctx.fillStyle = COL.sageBright;
+            } else {
+              ctx.shadowBlur = 0;
+              ctx.fillStyle = COL.platinum;
+            }
+            ctx.fillText(valStr, W / 2, 512);
+            ctx.shadowBlur = 0;
+
+            ctx.font = '500 27px JBMono, monospace';
+            ctx.fillStyle = COL.slate;
+            ctx.fillText('AVG GROSS / YEAR • 1988–2018', W / 2, 576);
+
+            // Chart Card
+            const cx = SAFE_L, cy = 635, cw = SAFE_W, ch = 825;
+            roundRect(cx, cy, cw, ch, 24);
+            ctx.fillStyle = COL.card;
+            ctx.fill();
+            ctx.strokeStyle = locked ? 'rgba(63, 185, 80, 0.55)' : COL.border;
+            ctx.lineWidth = 2;
+            ctx.stroke();
+
+            ctx.textAlign = 'left';
+            ctx.font = '500 22px JBMono, monospace';
+            ctx.fillStyle = COL.slate;
+            ctx.fillText('EQUITY CURVE // COMPOUNDING EDGE', cx + 36, cy + 48);
+
+            const pl = cx + 64, pr = cx + cw - 52, pt = cy + 92, pb = cy + ch - 78;
+            const pw = pr - pl, ph = pb - pt;
+
+            // Horizontal chart grid lines
+            ctx.strokeStyle = 'rgba(230, 237, 243, 0.06)';
+            ctx.lineWidth = 1;
+            for (let i = 0; i <= 4; i++) {
+              const gy = pt + (ph * i) / 4;
+              ctx.beginPath();
+              ctx.moveTo(pl, gy);
+              ctx.lineTo(pr, gy);
+              ctx.stroke();
+            }
+
+            const N = Math.max(2, Math.floor(140 * cp));
+            const medPts = [];
+            const wsPts = [];
+            for (let i = 0; i < N; i++) {
+              const u = i / 139;
+              const px = pl + u * pw;
+              const expV = (Math.exp(3.55 * u) - 1) / (Math.exp(3.55) - 1);
+              medPts.push([px, pt + ph * (0.94 - 0.88 * expV)]);
+              wsPts.push([px, pt + ph * (0.94 - 0.14 * u - 0.012 * Math.sin(u * 15))]);
+            }
+
+            // Soft green gradient fill under Medallion curve
+            if (medPts.length >= 2) {
+              const grad = ctx.createLinearGradient(0, pt, 0, pb);
+              grad.addColorStop(0, 'rgba(63, 185, 80, 0.34)');
+              grad.addColorStop(1, 'rgba(46, 160, 67, 0.02)');
+              ctx.beginPath();
+              ctx.moveTo(medPts[0][0], pb);
+              for (const [x, y] of medPts) ctx.lineTo(x, y);
+              ctx.lineTo(medPts[medPts.length - 1][0], pb);
+              ctx.closePath();
+              ctx.fillStyle = grad;
+              ctx.fill();
+            }
+
+            // Flat grey dashed WALL STREET (S&P 500) line rendered cleanly above fill
+            ctx.save();
+            ctx.setLineDash([12, 10]);
+            ctx.strokeStyle = 'rgba(139, 148, 158, 0.88)';
+            ctx.lineWidth = 4;
+            ctx.beginPath();
+            wsPts.forEach(([x, y], i) => i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y));
+            ctx.stroke();
+            ctx.restore();
+
+            // Glowing sage-green exponential curve
+            if (medPts.length >= 2) {
+              ctx.save();
+              ctx.strokeStyle = COL.sageBright;
+              ctx.lineWidth = 6;
+              ctx.lineCap = 'round';
+              ctx.lineJoin = 'round';
+              ctx.shadowColor = 'rgba(63, 185, 80, 0.85)';
+              ctx.shadowBlur = 22;
+              ctx.beginPath();
+              medPts.forEach(([x, y], i) => i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y));
+              ctx.stroke();
+              ctx.restore();
+
+              // Glowing head orb + lock-in shockwave pulse
+              const [hx, hy] = medPts[medPts.length - 1];
+              if (locked) {
+                const rp = clamp((lt - 3.50) / 0.70);
+                ctx.beginPath();
+                ctx.arc(hx, hy, 14 + 54 * easeOutCubic(rp), 0, Math.PI * 2);
+                ctx.strokeStyle = `rgba(63, 185, 80, ${(1 - rp) * 0.85})`;
+                ctx.lineWidth = 3;
+                ctx.stroke();
+              }
+              ctx.beginPath();
+              ctx.arc(hx, hy, 15, 0, Math.PI * 2);
+              ctx.fillStyle = 'rgba(63, 185, 80, 0.38)';
+              ctx.fill();
+              ctx.beginPath();
+              ctx.arc(hx, hy, 7, 0, Math.PI * 2);
+              ctx.fillStyle = COL.platinum;
+              ctx.fill();
+            }
+
+            // Chart labels
+            if (cp > 0.30) {
+              const la = clamp((cp - 0.30) / 0.25);
+              ctx.save();
+              ctx.globalAlpha = la;
+              ctx.textAlign = 'left';
+              ctx.font = '700 26px JBMono, monospace';
+              ctx.fillStyle = COL.sageBright;
+              ctx.fillText('MEDALLION FUND', cx + 70, cy + 148);
+              ctx.font = '500 23px JBMono, monospace';
+              ctx.fillStyle = COL.platinum;
+              ctx.fillText('+66.0% AVG GROSS', cx + 70, cy + 184);
+
+              ctx.textAlign = 'right';
+              ctx.fillStyle = COL.slate;
+              ctx.fillText('WALL STREET (S&P 500)', pr - 8, pb - 118);
+              ctx.restore();
+            }
+
+            ctx.restore();
+          }
+
+          // SCENE 4: 12.5s - 16.5s | The Lesson (Split Comparison)
+          function drawLesson(lt) {
+            const hp = easeOutCubic(lt / 0.34);
+            ctx.save();
+            ctx.globalAlpha = hp;
+            ctx.textAlign = 'center';
+            ctx.font = '700 28px JBMono, monospace';
+            ctx.fillStyle = COL.cyan;
+            ctx.fillText('02 // EXECUTION MODEL', W / 2, 360);
+            ctx.font = '800 56px InterUI, sans-serif';
+            ctx.fillStyle = COL.platinum;
+            ctx.fillText('Prediction vs. Rules', W / 2, 434);
+            ctx.restore();
+
+            // RETAIL Card (Crimson, slides from left)
+            const c1p = easeOutCubic((lt - 0.14) / 0.40);
+            const c1x = SAFE_L - (1 - c1p) * 130;
+            ctx.save();
+            ctx.globalAlpha = c1p;
+            roundRect(c1x, 535, SAFE_W, 355, 24);
+            ctx.fillStyle = 'rgba(34, 20, 24, 0.94)';
+            ctx.fill();
+            ctx.strokeStyle = 'rgba(248, 81, 73, 0.72)';
+            ctx.lineWidth = 3;
+            ctx.stroke();
+
+            roundRect(c1x, 535, 16, 355, 8);
+            ctx.fillStyle = COL.crimson;
+            ctx.fill();
+
+            ctx.textAlign = 'left';
+            ctx.font = '700 26px JBMono, monospace';
+            ctx.fillStyle = COL.crimson;
+            ctx.fillText('[ X ]  EMOTIONAL DISCRETION', c1x + 54, 602);
+            ctx.font = '800 44px JBMono, monospace';
+            ctx.fillText('RETAIL:', c1x + 54, 682);
+            ctx.fillStyle = COL.platinum;
+            ctx.fillText('hope • opinions • revenge', c1x + 54, 748);
+            ctx.font = '500 29px InterUI, sans-serif';
+            ctx.fillStyle = COL.slate;
+            ctx.fillText('Reacts to headlines. Overrides stops.', c1x + 54, 826);
+            ctx.restore();
+
+            // VS Divider
+            const vp = easeOutCubic((lt - 0.50) / 0.34);
+            ctx.save();
+            ctx.globalAlpha = vp;
+            const vy = 950;
+            ctx.strokeStyle = COL.border;
+            ctx.lineWidth = 2;
+            ctx.beginPath();
+            ctx.moveTo(SAFE_L + 40, vy);
+            ctx.lineTo(W / 2 - 58, vy);
+            ctx.moveTo(W / 2 + 58, vy);
+            ctx.lineTo(SAFE_R - 40, vy);
+            ctx.stroke();
+
+            roundRect(W / 2 - 46, vy - 26, 92, 52, 14);
+            ctx.fillStyle = COL.card;
+            ctx.fill();
+            ctx.strokeStyle = COL.cyan;
+            ctx.stroke();
+            ctx.textAlign = 'center';
+            ctx.font = '700 26px JBMono, monospace';
+            ctx.fillStyle = COL.cyan;
+            ctx.fillText('VS', W / 2, vy + 9);
+            ctx.restore();
+
+            // QUANT Card (Sage-Green, slides from right)
+            const c2p = easeOutCubic((lt - 0.72) / 0.42);
+            const c2x = SAFE_L + (1 - c2p) * 130;
+            ctx.save();
+            ctx.globalAlpha = c2p;
+            roundRect(c2x, 1010, SAFE_W, 355, 24);
+            ctx.fillStyle = 'rgba(18, 34, 26, 0.95)';
+            ctx.shadowColor = 'rgba(46, 160, 67, 0.18)';
+            ctx.shadowBlur = 32;
+            ctx.fill();
+            ctx.shadowBlur = 0;
+            ctx.strokeStyle = 'rgba(63, 185, 80, 0.82)';
+            ctx.lineWidth = 3;
+            ctx.stroke();
+
+            roundRect(c2x, 1010, 16, 355, 8);
+            ctx.fillStyle = COL.sageBright;
+            ctx.fill();
+
+            ctx.textAlign = 'left';
+            ctx.font = '700 26px JBMono, monospace';
+            ctx.fillStyle = COL.sageBright;
+            ctx.fillText('[ OK ]  SYSTEMATIC EDGE', c2x + 54, 1078);
+            ctx.font = '800 44px JBMono, monospace';
+            ctx.fillText('QUANT:', c2x + 54, 1158);
+            ctx.fillStyle = COL.platinum;
+            ctx.fillText('data • rules • discipline', c2x + 54, 1224);
+            ctx.font = '500 29px InterUI, sans-serif';
+            ctx.fillStyle = COL.slate;
+            ctx.fillText('Executes probabilities without hesitation.', c2x + 54, 1302);
+            ctx.restore();
+          }
+
+          // SCENE 5: 16.5s - 20.0s | Closing Punch & CTA
+          function drawCTA(lt) {
+            const ep = easeOutCubic(lt / 0.38);
+            const yShift = (1 - ep) * 40;
+
+            ctx.save();
+            ctx.globalAlpha = ep;
+            const cx = SAFE_L, cy = 635 + yShift, cw = SAFE_W, ch = 435;
+            roundRect(cx, cy, cw, ch, 24);
+            ctx.fillStyle = COL.card;
+            ctx.shadowColor = 'rgba(46, 160, 67, 0.16)';
+            ctx.shadowBlur = 36;
+            ctx.fill();
+            ctx.shadowBlur = 0;
+            ctx.strokeStyle = 'rgba(63, 185, 80, 0.65)';
+            ctx.lineWidth = 2;
+            ctx.stroke();
+
+            ctx.textAlign = 'left';
+            ctx.font = '500 24px JBMono, monospace';
+            ctx.fillStyle = COL.slate;
+            ctx.fillText('system_check.py // verified', cx + 40, cy + 56);
+            ctx.strokeStyle = COL.border;
+            ctx.beginPath();
+            ctx.moveTo(cx + 36, cy + 84);
+            ctx.lineTo(cx + cw - 36, cy + 84);
+            ctx.stroke();
+
+            // Typing prompt: > status: RULE_BASED_TRADER
+            const full = '> status: RULE_BASED_TRADER';
+            const n = Math.max(1, Math.floor(clamp((lt - 0.10) / 1.30) * full.length));
+            const vis = full.slice(0, n);
+
+            ctx.font = '700 46px JBMono, monospace';
+            const totalW = ctx.measureText(full).width;
+            const px = (W - totalW) / 2;
+            const py = cy + 216;
+
+            const p1 = vis.slice(0, 1);
+            const p2 = vis.slice(1, 10);
+            const p3 = vis.slice(10);
+
+            let curX = px;
+            if (p1) {
+              ctx.fillStyle = COL.cyan;
+              ctx.fillText(p1, curX, py);
+              curX += ctx.measureText(p1).width;
+            }
+            if (p2) {
+              ctx.fillStyle = COL.slate;
+              ctx.fillText(p2, curX, py);
+              curX += ctx.measureText(p2).width;
+            }
+            if (p3) {
+              ctx.fillStyle = COL.sageBright;
+              ctx.shadowColor = 'rgba(63, 185, 80, 0.45)';
+              ctx.shadowBlur = 14;
+              ctx.fillText(p3, curX, py);
+              ctx.shadowBlur = 0;
+              curX += ctx.measureText(p3).width;
+            }
+
+            if (Math.floor(lt * 5.2) % 2 === 0) {
+              ctx.fillStyle = COL.cyan;
+              ctx.fillRect(curX + 8, py - 40, 20, 48);
+            }
+
+            const cp = easeOutCubic((lt - 1.10) / 0.45);
+            ctx.save();
+            ctx.globalAlpha = cp;
+            ctx.textAlign = 'center';
+            ctx.font = '500 30px InterUI, sans-serif';
+            ctx.fillStyle = COL.slate;
+            ctx.fillText('Follow for daily institutional frameworks', W / 2, cy + 344);
+            ctx.restore();
+
+            // Final punch subtitle above persistent footer: DATA > EMOTION
+            const sp = easeOutCubic((lt - 0.72) / 0.50);
+            ctx.save();
+            ctx.globalAlpha = sp;
+            ctx.textAlign = 'center';
+            ctx.font = '800 66px JBMono, monospace';
+            ctx.fillStyle = COL.platinum;
+            ctx.fillText('DATA > EMOTION', W / 2, 1275 + (1 - sp) * 24);
+
+            const lw = 350 * sp;
+            roundRect(W / 2 - lw / 2, 1306, lw, 6, 3);
+            ctx.fillStyle = COL.sageBright;
+            ctx.shadowColor = 'rgba(63, 185, 80, 0.7)';
+            ctx.shadowBlur = 14;
+            ctx.fill();
+            ctx.restore();
+
+            ctx.restore();
+          }
+
+          window.renderFrame = function(t, totalDur) {
+            ctx.save();
+            const z = pulseZoom(t);
+            if (z > 1.0005) {
+              ctx.translate(W / 2, H / 2);
+              ctx.scale(z, z);
+              ctx.translate(-W / 2, -H / 2);
+            }
+
+            drawBackground(t);
+            if (t < 3.5) {
+              drawHook(t);
+            } else if (t < 8.0) {
+              drawSecret(t - 3.5);
+            } else if (t < 12.5) {
+              drawPayoff(t - 8.0);
+            } else if (t < 16.5) {
+              drawLesson(t - 12.5);
+            } else {
+              drawCTA(t - 16.5);
+            }
+            drawPersistentChrome(t, totalDur);
+            ctx.restore();
+          };
+          </script>
+          </body>
+          </html>
+          """
+
+          def render_video(total_dur: float):
+              with open("scene.html", "w", encoding="utf-8") as f:
+                  f.write(HTML_TEMPLATE)
+
+              n_frames = int(round(total_dur * FPS))
+              print(f"[3/3] Rendering {n_frames} frames ({WIDTH}x{HEIGHT} @ {FPS}fps) via Playwright Chromium...")
+
+              ffmpeg_cmd = [
+                  "ffmpeg", "-y",
+                  "-f", "image2pipe",
+                  "-vcodec", "png",
+                  "-r", str(FPS),
+                  "-i", "-",
+                  "-i", "final_audio.wav",
+                  "-c:v", "libx264",
+                  "-preset", "medium",
+                  "-crf", "20",
+                  "-pix_fmt", "yuv420p",
+                  "-c:a", "aac",
+                  "-b:a", "192k",
+                  "-movflags", "+faststart",
+                  "-shortest",
+                  "day21_jim_simons_story.mp4",
+              ]
+              proc = subprocess.Popen(ffmpeg_cmd, stdin=subprocess.PIPE)
+
+              with sync_playwright() as p:
+                  browser = p.chromium.launch(headless=True)
+                  page = browser.new_page(viewport={"width": WIDTH, "height": HEIGHT})
+                  page.goto("file://" + os.path.abspath("scene.html"), wait_until="load")
+                  page.evaluate("() => document.fonts.ready")
+
+                  for idx in range(n_frames):
+                      t = idx / FPS
+                      page.evaluate(f"window.renderFrame({t:.6f}, {total_dur:.6f})")
+                      png_bytes = page.screenshot(type="png")
+                      proc.stdin.write(png_bytes)
+                      if idx % 90 == 0:
+                          print(f"  Frame {idx}/{n_frames} ({t:.1f}s)")
+
+                  browser.close()
+
+              proc.stdin.close()
+              ret = proc.wait()
+              if ret != 0:
+                  raise RuntimeError(f"FFmpeg exited with code {ret}")
+              print("[DONE] Rendered day21_jim_simons_story.mp4 successfully.")
+
+          if __name__ == "__main__":
+              dur = build_audio()
+              render_video(dur)
+          PYEOF
+          python3 build_day21.py
+
+      - name: Upload Day 21 Premium Video Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: day21-jim-simons-premium
+          path: |
+            day21_jim_simons_story.mp4
+            voiceover_day21.mp3
